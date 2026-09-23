@@ -656,14 +656,18 @@ extern USB_SETUP_REQ   *Ctl_Setup;
 extern volatile UINT8   gDeviceConnectstatus;													/* USB����״̬ */
 extern void  CH56X_USB30_LmpInit( void );
 extern UINT8 U30HOST_SetConfig( UINT8 cfg );
-extern UINT8 U30HSOT_Enumerate( UINT8 *pbuf );
 extern UINT8 U30HOST_SetAddress( UINT8 addr );
 extern UINT8 U30HOST_ClearEndpStall( UINT8 endp );
 extern UINT8 U30HOST_CofDescrAnalyse( UINT8 *pbuf );
 extern UINT8 U30OST_GetDeviceDescr( UINT8 *buf ,UINT16 *len );
 extern UINT8 U30HOST_GetConfigDescr( UINT8 *buf ,UINT16 *len );
 extern UINT8 U30HostCtrlTransfer( PUINT8 ReqBuf, PUINT8 DatBuf, PUINT16 RetLen ) ; // ִ�п��ƴ���,ReqBufָ��8�ֽ�������,DatBufΪ�շ�������
-extern UINT8 U30HSOT_Enumerate_Hotrst( UINT8 *pbuf );
+/* U30HSOT_Enumerate/_Hotrst deliberately not carried over - dead weight in
+ * this package: nothing here or in evt3_camera.c calls either (the camera
+ * driver does its own manual enumeration via the individual primitives
+ * above), and U30HSOT_Enumerate's own body calls U30HOST_MS_CofDescrAnalyse,
+ * a mass-storage-specific function that lives in HOST_SS_ACCESS_SECTOR's
+ * ch32h417_udisk.c and has no business in a camera driver package. */
 
 /* Moved here from ch32h417_udisk.h (HOST_SS_ACCESS_SECTOR) - see usb_enum.c's
  * own comment on U30HOST_Issue_Bulk for why. */
