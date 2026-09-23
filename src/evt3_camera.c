@@ -869,23 +869,25 @@ static const CamRegWrite camTabStc[] = {
 /* ERC prologue/epilogue (Rust l.705-782). The two counted LUT loops
  * between them (unconditional in Rust and here - only the four register
  * writes below actually differ between rate_limiter=Some/None) run in
- * code. CAM_ERC_ENABLE selects which set gets built (PLAN.md Phase 5):
- * disabled matches the original, hardware-verified "erc off" sequence
+ * code. gCamErcMaxEvents != 0 selects the ERC-on set at runtime (the
+ * off set matches the original, hardware-verified "erc off" sequence
  * from Phase 2 byte-for-byte; enabled adds ErcReferencePeriod (0x6008)
  * and ErcTdTargetEventRate (0x600C), which Rust only ever writes in the
  * Some(rate_limiter) branch - never written (left at power-on default)
  * when disabled, matching the reference driver exactly. */
-#if CAM_ERC_ENABLE
+/* Both ERC variants are always built; EvtCam_InitSequence() picks at RUNTIME:
+ * gCamErcMaxEvents == 0 -> ERC off (no rate limit), else ERC on with that
+ * target. (Was a compile-time CAM_ERC_ENABLE switch.) */
 /* NOT const, unlike camTabBiases above: the 0x600C row is patched from
  * gCamErcMaxEvents (evt3_camera.h) right before each
  * EvtCam_InitSequence() run, via Camera_RefreshRateLimit() below - see
  * MBOX_OP_SET_RATE_LIMIT's own comment for why this one only takes
  * effect on the next restart rather than live. */
-static CamRegWrite camTabErcPre[] = {
+static CamRegWrite camTabErcPreOn[] = {
     { 0x6000, 0x00155400, 0 },                                   /* ErcReserved6000 */
     { 0x6004, 0x00000001, 0 },                                   /* ErcInDropRateControl: enable=1 */
     { 0x6008, (CAM_ERC_REFERENCE_US) & 0x3FF, 0 },                /* ErcReferencePeriod (10-bit) */
-    { 0x600C, (CAM_ERC_MAX_EVENTS) & 0x3FFFFF, 0 },               /* ErcTdTargetEventRate (22-bit) */
+    { 0x600C, 0 /* placeholder - overwritten from gCamErcMaxEvents before each init */, 0 },               /* ErcTdTargetEventRate (22-bit) */
     { 0x6028, 0x00000003, 0 },                                   /* ErcControl: enable=1, rsv_1_32=1 */
     { 0x602C, 0x00000001, 0 },                                   /* ErcReserved602C: select LUT @0x6800 */
 };
@@ -893,41 +895,39 @@ static CamRegWrite camTabErcPre[] = {
 static void Camera_RefreshRateLimit(void)
 {
     uint32_t i;
-    for (i = 0; i < CAM_LEN(camTabErcPre); i++) {
-        if (camTabErcPre[i].addr == 0x600C) {
-            camTabErcPre[i].value = gCamErcMaxEvents & 0x3FFFFFUL;
+    for (i = 0; i < CAM_LEN(camTabErcPreOn); i++) {
+        if (camTabErcPreOn[i].addr == 0x600C) {
+            camTabErcPreOn[i].value = gCamErcMaxEvents & 0x3FFFFFUL;
             break;
         }
     }
 }
-static const CamRegWrite camTabErcPost[] = {
+static const CamRegWrite camTabErcPostOn[] = {
     { 0x6050, 0x00000001, 0 },      /* ErcTDroppingControl: enable=1 (rate_limiter.is_some()) */
     { 0x6060, 0x00000000, 0 },      /* ErcHDroppingControl: enable=0 (Rust leaves this off too) */
     { 0x6070, 0x00000000, 0 },      /* ErcVDroppingControl: enable=0 (Rust leaves this off too) */
     { 0x6000, 0x00155401, 0 },      /* ErcReserved6000 */
     { 0x7004, 0x0000C5FF, 0 },      /* EdfReserved7004: rsv=0x1FF, ext_trigger=1, rsv_11_32=0x18 */
 };
-#else
-static const CamRegWrite camTabErcPre[] = {
+static const CamRegWrite camTabErcPreOff[] = {
     { 0x6000, 0x00155400, 0 },      /* ErcReserved6000 */
     { 0x6004, 0x00000000, 0 },      /* ErcInDropRateControl: enable=0 */
     { 0x6028, 0x00000002, 0 },      /* ErcControl: enable=0, rsv_1_32=1 */
     { 0x602C, 0x00000001, 0 },      /* ErcReserved602C: select LUT @0x6800 */
 };
-static const CamRegWrite camTabErcPost[] = {
+static const CamRegWrite camTabErcPostOff[] = {
     { 0x6050, 0x00000000, 0 },      /* ErcTDroppingControl: enable=0 */
     { 0x6060, 0x00000000, 0 },      /* ErcHDroppingControl: enable=0 */
     { 0x6070, 0x00000000, 0 },      /* ErcVDroppingControl: enable=0 */
     { 0x6000, 0x00155401, 0 },      /* ErcReserved6000 */
     { 0x7004, 0x0000C5FF, 0 },      /* EdfReserved7004: rsv=0x1FF, ext_trigger=1, rsv_11_32=0x18 */
 };
-#endif
 
 /* update_configuration biases (Rust l.1163-1232): update_bias! with
  * vdac_ctl=0 -> 0x11A10000 | idac. Values = default_configuration.biases
  * (Rust l.138-152), except the four rate-relevant biases below, which
  * pull from gCamBiasDiffOn/Diff/DiffOff/Refr (evt3_camera.h,
- * initialized from the CAM_BIAS_* defines but settable at runtime via
+ * set by the application (no driver defaults; start at 0) and settable at runtime via
  * MBOX_OP_SET_BIASES) - NOT const, since Camera_RefreshTunableBiases()
  * below patches these four rows' .value from the current globals right
  * before every EvtCam_InitSequence() run, so a runtime change survives
@@ -936,11 +936,11 @@ static CamRegWrite camTabBiases[] = {
     { 0x1000, 0x11A1007C, 0 },                     /* BiasPr         = 0x7C */
     { 0x1004, 0x11A10053, 0 },                     /* BiasFo         = 0x53 */
     { 0x100C, 0x11A10000, 0 },                     /* BiasHpf        = 0x00 */
-    { 0x1010, 0x11A10000 | CAM_BIAS_DIFF_ON, 0 },  /* BiasDiffOn (tunable)  */
-    { 0x1014, 0x11A10000 | CAM_BIAS_DIFF, 0 },     /* BiasDiff (tunable)    */
-    { 0x1018, 0x11A10000 | CAM_BIAS_DIFF_OFF, 0 }, /* BiasDiffOff (tunable) */
+    { 0x1010, 0x11A10000 | 0, 0 },  /* BiasDiffOn (tunable)  */
+    { 0x1014, 0x11A10000 | 0, 0 },     /* BiasDiff (tunable)    */
+    { 0x1018, 0x11A10000 | 0, 0 }, /* BiasDiffOff (tunable) */
     { 0x101C, 0x11A1005B, 0 },                     /* BiasInv        = 0x5B */
-    { 0x1020, 0x11A10000 | CAM_BIAS_REFR, 0 },     /* BiasRefr (tunable)    */
+    { 0x1020, 0x11A10000 | 0, 0 },     /* BiasRefr (tunable)    */
     { 0x1040, 0x11A1008C, 0 },                     /* BiasReqpuy     = 0x8C */
     { 0x1044, 0x11A1007C, 0 },                     /* BiasReqpux     = 0x7C */
     { 0x1048, 0x11A10094, 0 },                     /* BiasSendreqpdy = 0x94 */
@@ -1087,22 +1087,26 @@ uint8_t EvtCam_InitSequence(void)
     if (status != USB_INT_SUCCESS) return status;
 
     /* --- ERC off (Rust l.705-782) ------------------------------------- */
-#if CAM_ERC_ENABLE
-    Camera_RefreshRateLimit();
-    printf("[CAM] init: erc on (~%lu ev/s cap, %luus period)\r\n",
-           (unsigned long)((uint64_t)gCamErcMaxEvents * 1000000UL / CAM_ERC_REFERENCE_US),
-           (unsigned long)CAM_ERC_REFERENCE_US);
-#else
-    printf("[CAM] init: erc off\r\n");
-#endif
-    status = Camera_RunTable("[CAM] init: erc (pre)", camTabErcPre, CAM_LEN(camTabErcPre), 0);
+    const CamRegWrite *ercPre = camTabErcPreOff, *ercPost = camTabErcPostOff;
+    uint32_t ercPreN = CAM_LEN(camTabErcPreOff), ercPostN = CAM_LEN(camTabErcPostOff);
+    if (gCamErcMaxEvents != 0) {
+        Camera_RefreshRateLimit();
+        ercPre = camTabErcPreOn;   ercPreN = CAM_LEN(camTabErcPreOn);
+        ercPost = camTabErcPostOn; ercPostN = CAM_LEN(camTabErcPostOn);
+        printf("[CAM] init: erc on (~%lu ev/s cap, %luus period)\r\n",
+               (unsigned long)((uint64_t)gCamErcMaxEvents * 1000000UL / CAM_ERC_REFERENCE_US),
+               (unsigned long)CAM_ERC_REFERENCE_US);
+    } else {
+        printf("[CAM] init: erc off (no rate limit)\r\n");
+    }
+    status = Camera_RunTable("[CAM] init: erc (pre)", ercPre, ercPreN, 0);
     if (status != USB_INT_SUCCESS) return status;
     for (i = 0; i < 230; i++)                             /* ErcReserved6800 LUT */
         CAM_WR(0x6800 + i * 4, 0x08080808);
     CAM_WR(0x602C, 0x00000002);                           /* ErcReserved602C: select LUT @0x6400 */
     for (i = 0; i < 256; i++)                             /* TDropLut */
         CAM_WR(0x6400 + i * 4, ((2 * i + 1) << 16) | (2 * i));
-    status = Camera_RunTable("[CAM] init: erc (post)", camTabErcPost, CAM_LEN(camTabErcPost), 0);
+    status = Camera_RunTable("[CAM] init: erc (post)", ercPost, ercPostN, 0);
     if (status != USB_INT_SUCCESS) return status;
 
     /* --- Drain stale stream data (Rust l.783-796) --------------------- */
@@ -1180,14 +1184,15 @@ void EvtCam_StopStream(void)
 }
 
 /* See evt3_camera.h - runtime-adjustable mirrors of the CAM_BIAS and
- * CAM_ERC_MAX_EVENTS compile-time defaults. camTabBiases/camTabErcPre
+ * ERC rate limit. NO defaults live in the driver: these start at 0 and the
+ * application MUST set them (before EvtCam_InitSequence()). camTabBiases/camTabErcPre
  * above refresh their tunable rows from these right before each
  * EvtCam_InitSequence() run. */
-volatile uint8_t  gCamBiasDiffOn    = CAM_BIAS_DIFF_ON;
-volatile uint8_t  gCamBiasDiff      = CAM_BIAS_DIFF;
-volatile uint8_t  gCamBiasDiffOff   = CAM_BIAS_DIFF_OFF;
-volatile uint8_t  gCamBiasRefr      = CAM_BIAS_REFR;
-volatile uint32_t gCamErcMaxEvents  = CAM_ERC_MAX_EVENTS;
+volatile uint8_t  gCamBiasDiffOn    = 0;
+volatile uint8_t  gCamBiasDiff      = 0;
+volatile uint8_t  gCamBiasDiffOff   = 0;
+volatile uint8_t  gCamBiasRefr      = 0;
+volatile uint32_t gCamErcMaxEvents  = 0;
 
 /*********************************************************************
  * @fn      EvtCam_SetBiasesLive

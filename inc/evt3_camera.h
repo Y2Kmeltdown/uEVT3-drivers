@@ -54,17 +54,18 @@ extern "C" {
  * reference period - protects the host pipeline from motion bursts
  * regardless of bias tuning. ErcReferencePeriod is a 10-bit field (max
  * 1023 us); ErcTdTargetEventRate is a 22-bit field (max ~4.19M events/
- * period). Defaults below are HOST_SS_ACCESS_SECTOR's own hardware-tuned
- * values (~10M events/period at a 1000us reference) - re-tune for your
- * own pipeline's actual throughput ceiling rather than assuming these. */
-#define CAM_ERC_ENABLE           1        /* 1 = enable in-sensor rate limiting */
+ * period). The driver provides NO default limit - the application sets
+ * gCamErcMaxEvents (below); 0 = ERC off (no rate limit,
+ * chosen at runtime). HOST_SS_ACCESS_SECTOR used 10000 (~10M ev/s at a
+ * 1000 us reference), tuned to its own pipeline. */
 #define CAM_ERC_REFERENCE_US     1000     /* ErcReferencePeriod duration, max 1023 */
-#define CAM_ERC_MAX_EVENTS       10000    /* ErcTdTargetEventRate ceiling per period */
 
 /* Sensor bias tuning: raises the bar for a pixel to fire at all (fewer
  * events generated, not just fewer forwarded) or lengthens each pixel's
- * post-fire dead time (caps a single hot pixel's own max rate). Defaults
- * match the vendor default_configuration. DiffOn/DiffOff/Diff are the
+ * post-fire dead time (caps a single hot pixel's own max rate). The driver
+ * provides NO default values - the application sets gCamBias* (below);
+ * vendor default_configuration is on=90 diff=77 off=90 refr=20 (0x5A/0x4D/
+ * 0x5A/0x14). DiffOn/DiffOff/Diff are the
  * contrast-threshold biases (higher = less sensitive, fewer events in
  * busy/high-contrast scenes); Refr is the refractory-period bias (higher
  * = longer pixel dead time after firing). All are raw idac byte values
@@ -73,10 +74,6 @@ extern "C" {
  * values and the other, less rate-relevant biases (Pr/Fo/Hpf/Inv/
  * Reqpuy/Reqpux/Sendreqpdy/Unknown1/Unknown2), which are left at their
  * verified defaults. */
-#define CAM_BIAS_DIFF_ON         0x5A
-#define CAM_BIAS_DIFF            0x4D
-#define CAM_BIAS_DIFF_OFF        0x5A
-#define CAM_BIAS_REFR            0x14
 
 /* Driver-local status codes (kept clear of the USB_INT_* range 0x13-0x20). */
 #define CAM_ERR_TIMEOUT     0x30    /* bounded poll spun out, no data   */
@@ -149,12 +146,11 @@ uint8_t EvtCam_StartStream(void);
 /* Best-effort shutdown (Rust Drop): all errors ignored. */
 void    EvtCam_StopStream(void);
 
-/* Runtime-adjustable mirrors of the CAM_BIAS and CAM_ERC_MAX_EVENTS
- * defines above (which only supply their initial values). camTabBiases/
- * camTabErcPre (evt3_camera.c) refresh their tunable rows from these
- * right before each EvtCam_InitSequence() run, so a value changed here is
- * what a fresh init actually writes - not the original compiled-in
- * default. */
+/* Bias and ERC rate-limit settings. The driver ships NO defaults: these start
+ * at 0 and the application MUST set them before EvtCam_InitSequence().
+ * camTabBiases/camTabErcPre (evt3_camera.c) refresh their tunable rows from
+ * these right before each EvtCam_InitSequence() run, so a value changed here
+ * is what a fresh init writes. */
 extern volatile uint8_t  gCamBiasDiffOn;
 extern volatile uint8_t  gCamBiasDiff;
 extern volatile uint8_t  gCamBiasDiffOff;

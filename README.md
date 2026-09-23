@@ -40,7 +40,7 @@ sensor init sequence, EVT3 stream reads, bias/ERC tuning).
 | `EvtCam_InfoCmd()` | Raw info command + reply drain. |
 | `EvtCam_SetBiasesLive()` | Update sensor biases without a restart (the sensor genuinely supports this live). |
 | `gDeviceConnectstatus` / `gDeviceUsbType` | Link-state signal (from `usb_enum.h`) - poll these for connect/disconnect and SuperSpeed-vs-fallback. |
-| `gCamBiasDiffOn/Diff/DiffOff/Refr`, `gCamErcMaxEvents` | Runtime-adjustable bias/ERC tunables - change these, then re-run `EvtCam_InitSequence()` to apply. |
+| `gCamBiasDiffOn/Diff/DiffOff/Refr`, `gCamErcMaxEvents` | Bias/ERC tunables. **The driver sets no defaults (they start at 0) - the application must set them before `EvtCam_InitSequence()`**; change them later and re-run `EvtCam_InitSequence()` to apply (biases can also be changed live via `EvtCam_SetBiasesLive()`). |
 
 ## Wiring a new project (MounRiver Studio / Eclipse CDT `.cproject`)
 
@@ -59,6 +59,8 @@ sensor init sequence, EVT3 stream reads, bias/ERC tuning).
 #include "evt3_camera.h"
 
 EvtCam_Init();                      /* once, at startup */
+gCamBiasDiffOn = 90; gCamBiasDiff = 77; gCamBiasDiffOff = 90; gCamBiasRefr = 20;
+gCamErcMaxEvents = 10000;           /* app-chosen: driver has NO defaults (start at 0) */
 
 /* ... wait for gDeviceConnectstatus == USB_INT_CONNECT
        && gDeviceUsbType == USB_U30_SPEED ... */
@@ -70,7 +72,10 @@ EvtCam_StartStream();
 
 uint8_t buf[8192];
 uint32_t len = 0, gotPkts = 0;
-EvtCam_StreamReadEx(buf, 8, 1, &len, &gotPkts, 5000);   /* poll in a loop */
+/* spin budget is a TOTAL per call and must scale with packets:
+   2,000,000 * packets / 32. A tiny value (e.g. 5000) abandons reads mid-burst
+   and the stream wedges into a permanent timeout storm. */
+EvtCam_StreamReadEx(buf, 8, 1, &len, &gotPkts, 2000000UL * 8 / 32);   /* poll in a loop */
 
 EvtCam_StopStream();
 /* to start again: EvtCam_InitSequence() then EvtCam_StartStream() again -
