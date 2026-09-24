@@ -1,10 +1,3 @@
-#ifndef AMB_LO
-#define AMB_LO EVT3_AMBIG_LO_US
-#endif
-#ifndef AMB_HI
-#define AMB_HI EVT3_AMBIG_HI_US
-#endif
-
 /* Fast decode body, included by evt3_decode.c (with DECODE_NAME defined, built
  * at -O2). All decoder state lives in locals for the loop
  * (the uint16_t ring stores may alias d->..., which would otherwise force a
@@ -22,11 +15,11 @@ uint32_t DECODE_NAME(Evt3Decoder *d, const uint8_t *buf, uint32_t len,
     static Evt3Event sink;
     uint32_t hd = *head, y = d->y, bx = d->baseX, pol = d->basePol;
     uint32_t th = d->timeHigh, tl = d->timeLow, t = d->tRun, have = d->haveTime;
-    int32_t  mm = d->mm;
+    uint32_t tmax = d->tMax, lagBand = 0, tlw = 0, gaps = 0;
+    uint32_t aftermark = d->afterMark;
     uint32_t yOk = y < EVT3_HEIGHT, polBit = pol << 15;
     uint32_t n = 0, on = 0, bad = 0, mg = 0, ma = 0, mb = 0, oth = 0, trig = 0;
-    uint32_t back = 0, resync = 0, wraps = 0, backMax = s->backMaxUs;
-    uint32_t ambig = 0, ambigBack = 0;
+    uint32_t back = 0, wraps = 0, backMax = s->backMaxUs;
 
     if (!ring) { ring = &sink; mask = 0; }
 
@@ -59,35 +52,33 @@ uint32_t DECODE_NAME(Evt3Decoder *d, const uint8_t *buf, uint32_t len,
          * 6.1 vs 6.5 cyc/B live; a random synthetic mix favours the switch by
          * ~9%, but real Y/X/E0FF/TIME_LOW ordering is regular). */
         if (v == 0xE0FF) { mg++; continue; }
-        if ((v >> 12) == 6) {                       /* TIME_LOW: running timeline, see Evt3_DecodeRef */
-            uint32_t lo = v & 0xFFF;
+        if ((v >> 12) == 6) {                       /* TIME_LOW: TIME_HIGH-anchored, see Evt3_DecodeRef */
+            uint32_t lo = v & 0xFFF, k;
+            int32_t dm;
             if (have) {
-                int32_t step = (int32_t)((lo - tl) & 0xFFF), nt;   /* signed 12-bit step */
-                s->dlHist[((lo - tl) & 0xFFF) >> 7]++;
-                if (DECODE_MODE == 0) {
-                    if (step > 2048) step -= 4096;               /* plain signed 12-bit (A/B baseline) */
-                } else if (step >= AMB_LO) {
-                    if (step >= AMB_HI) {
-                        step -= 4096;
-                    } else if (DECODE_MODE == 2) {  /* ambiguous: pick the hypothesis nearer the TIME_HIGH-derived time */
-                        int32_t sc = (int32_t)(((((uint32_t)th << 12) | lo) - t) << 8) >> 8;
-                        int32_t da = sc - step, db = sc - (step - 4096);
-                        ambig++;
-                        if ((db < 0 ? -db : db) < (da < 0 ? -da : da)) { step -= 4096; ambigBack++; }
-                    }
-                }
-                if (step < 0) {
-                    uint32_t b = (uint32_t)-step;
+                (aftermark ? s->dlM : s->dlN)[((lo - tl) & 0xFFF) >> 8]++;
+            }
+            aftermark = 0;
+            if (have) {
+                uint32_t nt = Evt3_PickTime(th, lo, t, &k);
+                int32_t dT = Evt3_S24(nt - t);
+                s->kChoice[k][lo >> 9]++;
+                if (dT < 0) {
+                    uint32_t b = (uint32_t)-dT;
                     back++;
                     if (b > backMax) backMax = b;
+                } else if (dT > 5200) {
+                    gaps++;
                 }
-                nt = (int32_t)t + step;
-                if (step > 0 && nt >= 0x1000000) wraps++;
-                t = (uint32_t)nt & 0xFFFFFFu;
+                t = nt;
             } else {
                 t = lo;
             }
             tl = lo;
+            tlw++;
+            dm = Evt3_S24(t - tmax);
+            if (dm > 0) tmax = t;
+            else if (-dm >= 3500 && -dm <= 4700) lagBand++;
             continue;
         }
         switch (v >> 12) {
@@ -135,39 +126,20 @@ uint32_t DECODE_NAME(Evt3Decoder *d, const uint8_t *buf, uint32_t len,
             bx = (bx + width) & 0xFFFF;                /* same 16-bit wrap as the reference */
             break;
         }
-        case 0x8: {                                 /* TIME_HIGH: sync / resync only */
-            uint32_t h = v & 0xFFF, cand = (h << 12) | tl;
+        case 0x8: {                                 /* TIME_HIGH */
+            uint32_t h = v & 0xFFF, k;
+            if (have && h < th && (th - h) > 2048u) wraps++;
             th = h;
             if (!have) {
-                t = cand;
+                t = ((h << 12) | tl) & 0xFFFFFFu;
+                tmax = t;
                 have = 1;
             } else {
-                int32_t diff = (int32_t)((cand - t) << 8) >> 8, bk = (diff + 4352) >> 9;
-                s->hDiff[bk < 0 ? 0 : bk > 16 ? 16 : bk]++;
-                if (diff > EVT3_RESYNC_SOFT_US)       mm = mm > 0 ? mm + 1 : 1;
-                else if (diff < -EVT3_RESYNC_SOFT_US) mm = mm < 0 ? mm - 1 : -1;
-                else                                  mm = 0;
-#if defined(DECODE_CAP) && defined(EVT3_AB_TEST)
-                if (mm == 1 || mm == -1) {          /* a disagreement episode starts: snapshot the words before it */
-                    uint32_t nb = (uint32_t)(w - (const uint16_t *)buf), k;   /* words so far in this call (w is past this word) */
-                    const uint16_t *src = (const uint16_t *)buf + (nb > EVT3_CAP_WORDS ? nb - EVT3_CAP_WORDS : 0);
-                    sCapPend.n = (uint16_t)(nb > EVT3_CAP_WORDS ? EVT3_CAP_WORDS : nb);
-                    for (k = 0; k < sCapPend.n; k++) sCapPend.w[k] = src[k];
-                    sCapPend.diff0 = diff; sCapPend.tRun0 = t; sCapPend.tl0 = tl; sCapPend.h0 = h;
-                    sCapPendValid = 1;
-                }
-#endif
-                if (diff > EVT3_RESYNC_US || diff < -EVT3_RESYNC_US ||
-                    mm >= EVT3_RESYNC_RUN || mm <= -EVT3_RESYNC_RUN) {
-#if defined(DECODE_CAP) && defined(EVT3_AB_TEST)
-                    if (sCapPendValid && gEvt3CapN < EVT3_CAP_MAX) {
-                        sCapPend.diff1 = diff;
-                        gEvt3Cap[gEvt3CapN++] = sCapPend;
-                    }
-                    sCapPendValid = 0;
-#endif
-                    t = cand; mm = 0; resync++;
-                }
+                uint32_t nt = Evt3_PickTime(h, tl, t, &k);
+                int32_t dT = Evt3_S24(nt - t);
+                s->kChoice[k][tl >> 9]++;
+                if (dT > 5200 || dT < -5200) gaps++;
+                t = nt;
             }
             break;
         }
@@ -177,7 +149,7 @@ uint32_t DECODE_NAME(Evt3Decoder *d, const uint8_t *buf, uint32_t len,
         case 0xE:                                   /* OTHERS */
             if (v == 0xE0FF)      mg++;
             else if (v == 0xE014) ma++;
-            else if (v == 0xE016) mb++;
+            else if (v == 0xE016) { mb++; aftermark = 1; }
             else                  oth++;
             break;
         case 0x7:
@@ -191,13 +163,13 @@ uint32_t DECODE_NAME(Evt3Decoder *d, const uint8_t *buf, uint32_t len,
 
     d->y = (uint16_t)y; d->baseX = (uint16_t)bx; d->basePol = (uint8_t)pol;
     d->timeHigh = (uint16_t)th; d->timeLow = (uint16_t)tl;
-    d->tRun = t; d->haveTime = (uint8_t)have; d->mm = (int16_t)mm;
+    d->tRun = t; d->haveTime = (uint8_t)have; d->tMax = tmax; d->afterMark = (uint8_t)aftermark;
     *head = hd;
     s->events += n; s->onEvents += on; s->badRange += bad;
     s->markGroup += mg; s->markPairA += ma; s->markPairB += mb;
     s->otherWords += oth; s->triggers += trig;
-    s->backSteps += back; s->resyncs += resync; s->wraps += wraps;
-    s->ambig += ambig; s->ambigBack += ambigBack;
+    s->backSteps += back; s->wraps += wraps;
+    s->lagBand += lagBand; s->tlWords += tlw; s->gaps += gaps;
     s->backMaxUs = backMax;
     return n;
 }

@@ -15,12 +15,15 @@ inc/
   usb_enum.h     - USB3 enumeration + bulk-transfer primitives
   evt3_camera.h  - the camera protocol driver's public API (read this one)
   evt3_decode.h  - EVT3 stream decoder API (raw bytes -> x/y/polarity/time events)
+  evt3_accum.h   - event-frame accumulator API (decoded events -> time-windowed frames)
 src/
   usbss_host.c
   usb_enum.c
   evt3_camera.c
   evt3_decode.c       - decoder: reference implementation + the -O2 production build
   evt3_decode_impl.h  - the fast decoder body (private; included by evt3_decode.c)
+  evt3_accum.c        - accumulator (+ the original implementation kept for benchmarking)
+  evt3_accum_impl.h   - the restructured hot path (private; included by evt3_accum.c)
 ```
 
 `usbss_host`/`usb_enum` are generic CH32H417 USB3 host plumbing with no camera
@@ -28,7 +31,8 @@ awareness at all - `evt3_camera` is the actual Prophesee protocol layer built
 on top of them (register read/write over the command channel, the ~784-row
 sensor init sequence, EVT3 stream reads, bias/ERC tuning). `evt3_decode` is
 independent of the USB code (pure C over a byte buffer) and can be used on its
-own, e.g. to decode a recording.
+own, e.g. to decode a recording. `evt3_accum` sits on top of `evt3_decode`
+(it consumes `Evt3Event`s) and is equally independent of the USB code.
 
 ## Public API
 
@@ -97,19 +101,30 @@ is built at `-O2` regardless of the project's optimisation level. It matches
 **Timestamps: read this before using `t`.**
 - `t` is a running 24-bit microsecond timeline (wraps every 16.7 s; compare
   with signed 24-bit differences, e.g. `(int32_t)((a - b) << 8) >> 8`).
-- It is **not monotonic**. Every ~4 ms the stream steps back by typically
-  0.15-1.5 ms. A consumer that windows by time needs about **2.5 ms of reorder
-  allowance**; do not assume events arrive in time order.
+- It is **not monotonic**. Every ~4 ms the stream steps back, mostly by
+  0.25-0.65 ms with a tail out to ~3 ms. A consumer that windows by time needs
+  **a few ms of reorder allowance** (the accumulator example uses 2.5 ms and
+  measured a needed lag of 1.3-1.8 ms on a busy scene, occasionally more);
+  do not assume events arrive in time order.
 - It is built from the steps between `TIME_LOW` words, *not* from
   `(TIME_HIGH<<12)|TIME_LOW`: this camera's `TIME_HIGH` repeats constantly and
   increments up to ~0.5 ms before `TIME_LOW` wraps, which would put events in
   the wrong 4096 us slot at every boundary. `TIME_HIGH` only syncs and resyncs
-  the timeline (`EVT3_RESYNC_*` in the header).
-- **Known limitation:** back-steps near or beyond 2048 us are ambiguous with a
-  forward wrap, so the timeline can drift by whole 4096 us periods until
-  `TIME_HIGH` resyncs it. Measured on a very busy scene: none in most seconds,
-  up to about 1% of events in the worst. Anything using windows shorter than
-  ~4 ms will see it. See the header for details.
+  the timeline (`EVT3_RESYNC_*` in the header). A step is only known modulo
+  4096 us, so mid-size ones (`EVT3_AMBIG_*`, 512-3584 us) are decided by which
+  reading lies nearer the `TIME_HIGH`-derived time.
+- The stream can also contain **gaps of whole 4096 us periods** (`TIME_HIGH`
+  jumps by N while `TIME_LOW` carries on; seen at stream start, and once
+  measured as 12 periods = ~49 ms). Only `TIME_HIGH` shows them; the decoder
+  resyncs immediately.
+- **Known limitation, not fixed:** around period boundaries the timeline can
+  end up one 4096 us period ahead of or behind `TIME_HIGH` and stay wrong until
+  the persistence rule resyncs it (12 consecutive `TIME_HIGH` words). Measured:
+  roughly 10-15 resyncs per second and, in the worst seconds on a busy scene,
+  of the order of 0-1% of events in the wrong 4 ms slot. Windows much shorter
+  than ~4 ms will see it; 33 ms windows mostly hide it. `Evt3Stats.resyncs`,
+  `.hDiff` (TIME_HIGH vs timeline) and `.ambig` measure it. I did not find the
+  boundary-case cause.
 
 **Stream markers (`0xE` words).** `E0FF` is a per-timestamp-group marker (very
 frequent); `E014`+`E016` is a 5-word record pair (each followed by an `Fxxx
@@ -122,8 +137,81 @@ returned ring contents, the final `Evt3Decoder` struct (`memcmp`) and the head.
 `HOST_SS_EVT3_DECODE/V5F/User/main.c` (`RunBench`, `SynthFixture`) does exactly
 this on each stream start and prints `[BENCH] ... matches ref`; copy it.
 
-**Worked consumer.** `HOST_SS_EVT3_DECODE/V5F/User/evt3_accum.c` is an event-frame
-accumulator (time windows with a reorder slack, wrap-safe) built on this API.
+## Event-frame accumulator (`evt3_accum.h`)
+
+Bins decoded events into fixed time windows and hands each finished window to
+your callback as an image. Each pixel is a signed `int8` count (+1 per ON event,
+-1 per OFF event, saturating at +-127) at 1/4 resolution (`ACC_SHIFT 2`:
+320x180 for the 1280x720 sensor). Full resolution does not fit in the V5F's
+256 KB DTCM; change `ACC_SHIFT` to trade resolution for RAM (it is 2 x 57.6 KB
+at the default).
+
+| Function / type | Purpose |
+|---|---|
+| `Acc_Init(windowUs, slackUs, onFrame)` | Reset and configure. Call at every stream start (it clears both frame buffers, ~115 KB). |
+| `Acc_Consume(ring, mask, head0, n)` | Consume `n` events from the decoder's ring starting at ring index `head0` (exactly the `head0` / return value pair from `Evt3_Decode`). |
+| `AccFrame` | Passed to the callback: `px` (row-major `ACC_H` x `ACC_W` `int8`), `startT` (24-bit sensor us), `events`, `activePx` (non-zero pixels). |
+| `gAcc` (`AccStats`) | Monotonic counters (frames, skipped windows, events, late events, summed active pixels) plus `lateMaxUs` / `lagMaxUs`, which you can reset for a per-interval maximum. |
+
+```c
+#include "evt3_decode.h"
+#include "evt3_accum.h"
+
+static void OnFrame(const AccFrame *f)
+{
+    /* f->px is valid ONLY inside this call: use it or copy it now */
+}
+
+Acc_Init(33333, 2500, OnFrame);          /* ~30 fps windows, 2.5 ms reorder slack */
+
+/* in the read loop, right after each Evt3_Decode slice (see the decoder usage above): */
+head0 = head;
+n = Evt3_Decode(&dec, buf + off, sl & ~1u, ring, RING - 1, &head);
+Acc_Consume(ring, RING - 1, head0, n);   /* may call OnFrame */
+```
+
+**How windows work.**
+- Frame boundaries use the signed 24-bit distance from the frame start, so the
+  16.7 s timestamp wrap needs no special handling.
+- Two frame buffers ping-pong: frame A is current, B receives events that fall
+  in the slack region after A's end. A is closed (and `onFrame` called) only when
+  an event arrives at least `window + slack` past its start. That is what makes
+  the decoder's out-of-order timestamps (see above) land in the right frame:
+  choose `slackUs` at least as large as the reorder you see (`gAcc.lagMaxUs`
+  reports it; 2500 us covered this camera's typical 1.3-1.8 ms).
+- Events older than the open frame (later than the slack allows) are dropped and
+  counted in `gAcc.late`, with `lateMaxUs` giving how late.
+- **Frames only close when events arrive.** In a silent scene no frame is
+  emitted, and long silences are skipped in O(1) (`framesSkipped`) rather than
+  producing empty frames. A display therefore needs its own idle timer (see
+  `HOST_SS_EVT3_DECODE/V5F/User/frame_view.c`, `View_Tick`).
+- The callback runs synchronously inside `Acc_Consume`, on the caller's
+  context: keep it short, or hand the frame off. There is one accumulator
+  instance (module-level state).
+
+**Cost.** About 32 CPU cycles per event on the V5F at 400 MHz (measured; the
+hot loop is roughly 38 instructions), plus a per-frame-close cost for clearing
+57.6 KB (not measured separately; on the order of tens of thousands of cycles,
+estimated from the size). At a 33 ms window the per-frame part is small next to
+tens of thousands of events; at a very short window it would dominate. The active-pixel count is maintained per event
+(a pixel going 0 -> non-zero or back), so no per-frame scan is needed.
+
+**Structure note.** The per-event loop is deliberately call-free: it runs until
+an event needs a frame closed, returns its index, and the caller advances the
+frames (slow path, may call `onFrame`) and re-enters. An earlier single-function
+version with the close call inside the loop spilled its state to the stack and
+was 26% slower (43 vs 32 cycles/event), at any optimisation level. The old
+version is kept as `Acc_ConsumeV0` (and the new one is also built as
+`Acc_ConsumeV1_Os` / `Acc_ConsumeV1_O2`) together with `Acc_Checksum()`, so the
+equivalence of two implementations can be checked: run each from `Acc_Init` on
+the same events and compare checksums (see `RunAccBench` in
+`HOST_SS_EVT3_DECODE/V5F/User/main.c`, which also exercises frame closes and
+the late-event path by using zero slack and a tiny window).
+
+**Worked application.** `HOST_SS_EVT3_DECODE/V5F/User/` is a complete example:
+`main.c` (stream loop, UART commands, `APP_MODE` debug/frame build switch) and
+`frame_view.c` (a live 80x20 ASCII view of the accumulated frames at 15 fps
+over an interrupt-driven UART queue).
 
 ## Wiring a new project (MounRiver Studio / Eclipse CDT `.cproject`)
 
