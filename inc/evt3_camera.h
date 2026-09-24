@@ -124,6 +124,19 @@ uint8_t EvtCam_StreamRead(uint8_t *buf, uint8_t packets, uint32_t *len, uint32_t
 uint8_t EvtCam_StreamReadEx(uint8_t *buf, uint8_t packets, uint8_t burst,
                             uint32_t *len, uint32_t *gotPkts, uint32_t spinLimit);
 
+/* RECOMMENDED stream read. Up to maxPackets packets as back-to-back single-packet
+ * transfers into consecutive buffer positions; *len is exactly the bytes received,
+ * contiguous, with no stale data. Prefer this to EvtCam_StreamRead/ReadEx, whose
+ * multi-packet submissions can return stale bytes from an earlier fill after a
+ * short packet in the middle (a documented known bug that shows up as bogus
+ * timestamp jumps and lost/duplicated events downstream). A short packet ends the
+ * read early. spinLimit is the TOTAL budget (about 2,000,000 * maxPackets / 32),
+ * split evenly per packet. Returns USB_INT_SUCCESS if at least one packet arrived
+ * (partial data included), else the failing status such as CAM_ERR_TIMEOUT.
+ * gotPkts (may be NULL) = packets received. */
+uint8_t EvtCam_StreamReadSafe(uint8_t *buf, uint8_t maxPackets, uint32_t *len,
+                              uint32_t *gotPkts, uint32_t spinLimit);
+
 /* Endpoint resync for a wedged stream: quiesce the RX engine, then
  * CLEAR_FEATURE(ENDPOINT_HALT) on EP 0x81 (resets USB3 bulk sequence
  * numbers on both sides; the driver's own seq counter is reset to 0 too). */

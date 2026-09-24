@@ -513,7 +513,16 @@ uint8_t EvtCam_StreamIn(uint8_t *buf, uint32_t *len, uint32_t spinLimit)
  *          countdown) and the engine is quiesced. gotPkts (may be NULL)
  *          returns the ACKed packet count.
  *
- *          KNOWN BUG, NOT YET SAFELY FIXABLE (PLAN.md Phase 8): this
+ *          *** PREFER EvtCam_StreamReadSafe() (below): it avoids the bug
+ *          described next by issuing single-packet transfers back to back,
+ *          never reading a per-packet length out of a multi-packet
+ *          submission. Measured on hardware, this bug is what produced
+ *          bogus timestamp jumps, TIME_HIGH going backwards and unmatched
+ *          event counts downstream; see EvtCam_StreamReadSafe's comment. ***
+ *
+ *          KNOWN BUG (PLAN.md Phase 8; the two fixes tried inside this
+ *          function's single multi-packet submission collapsed throughput,
+ *          the back-to-back single-packet approach does not): this
  *          length formula assumes every packet before the last was a
  *          full 1024 bytes. When a real motion burst raises the event
  *          rate, a packet in the MIDDLE of a submission can come back
@@ -651,6 +660,65 @@ uint8_t EvtCam_StreamReadEx(uint8_t *buf, uint8_t packets, uint8_t burst,
 uint8_t EvtCam_StreamRead(uint8_t *buf, uint8_t packets, uint32_t *len, uint32_t spinLimit)
 {
     return EvtCam_StreamReadEx(buf, packets, 1, len, NULL, spinLimit);
+}
+
+/*********************************************************************
+ * @fn      EvtCam_StreamReadSafe
+ * @brief   Read up to maxPackets 1024-byte packets as back-to-back
+ *          SINGLE-packet transfers into consecutive buffer positions, and
+ *          return exactly the bytes received, contiguously.
+ *
+ *          Why this exists: EvtCam_StreamReadEx's multi-packet submission
+ *          derives its length as (packets-1)*1024 + last-packet length. A
+ *          packet in the middle that comes back short leaves stale bytes
+ *          (from an earlier fill of the buffer) in the gap, and those are
+ *          returned as data. They are perfectly valid-looking old EVT3
+ *          words, so they show up as timestamps stepping back or jumping by
+ *          whole periods, TIME_HIGH going backwards, and event counts that
+ *          do not match the sensor's own E014 count. Measured (busy scene,
+ *          8-packet submissions): about 7% of the packet boundaries inside
+ *          a read were discontinuous, only 92.5% of E014 count checks were
+ *          exact and 0.33% of events were unaccounted for; with one packet
+ *          per read: 0 timestamp errors and 99.999% exact counts.
+ *
+ *          Here every transfer's length comes from a single read of
+ *          UH_RX_CTRL for a one-packet submission (the same as the single
+ *          packet path, which is exact), so no length is ever guessed. A
+ *          short packet ends the read (the device has nothing more right
+ *          now), so a quiet stream returns promptly instead of waiting for
+ *          packets that are not coming.
+ *
+ *          spinLimit is the TOTAL poll budget for the whole call (same
+ *          convention as EvtCam_StreamReadEx: scale it with the packet
+ *          count, about 2,000,000 * maxPackets / 32); each packet gets an
+ *          equal share. Returns USB_INT_SUCCESS with *len > 0 if at least
+ *          one packet arrived, otherwise the failing packet's status
+ *          (e.g. CAM_ERR_TIMEOUT). gotPkts (may be NULL) = packets received.
+ */
+uint8_t EvtCam_StreamReadSafe(uint8_t *buf, uint8_t maxPackets, uint32_t *len,
+                              uint32_t *gotPkts, uint32_t spinLimit)
+{
+    uint32_t total = 0, got = 0, perPacket, l;
+    uint8_t status = USB_INT_SUCCESS;
+
+    *len = 0;
+    if (gotPkts) *gotPkts = 0;
+    if (maxPackets == 0) return CAM_ERR_BAD_REPLY;
+    perPacket = spinLimit / maxPackets;
+    if (perPacket == 0) perPacket = 1;
+
+    while (got < maxPackets) {
+        l = 0;
+        status = EvtCam_StreamIn(buf + total, &l, perPacket);
+        if (status != USB_INT_SUCCESS) break;
+        total += l;
+        got++;
+        if (l < CAM_MAX_PACK) break;            /* short packet: the device has no more for now */
+    }
+    *len = total;
+    if (gotPkts) *gotPkts = got;
+    if (got > 0) return USB_INT_SUCCESS;        /* partial data is good data */
+    return status;
 }
 
 /*********************************************************************

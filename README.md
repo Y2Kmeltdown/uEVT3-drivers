@@ -43,7 +43,8 @@ own, e.g. to decode a recording. `evt3_accum` sits on top of `evt3_decode`
 | `EvtCam_InitSequence()` | Full sensor init (handshake, biases, ERC, stream drain). Re-run before every `EvtCam_StartStream()`, not just once. |
 | `EvtCam_StartStream()` | Start the EVT3 event stream. |
 | `EvtCam_StopStream()` | Best-effort shutdown (ignores errors, like the reference driver's `Drop`). |
-| `EvtCam_StreamRead()` / `EvtCam_StreamReadEx()` | Bounded multi-packet bulk-IN read of the EVT3 stream on EP 0x81. |
+| **`EvtCam_StreamReadSafe()`** | **Use this to read the stream.** Up to N 1024-byte packets as back-to-back single-packet transfers; returns exactly the bytes received, contiguous. A short packet ends the read. |
+| `EvtCam_StreamRead()` / `EvtCam_StreamReadEx()` | Bounded multi-packet bulk-IN read on EP 0x81. **Known bug: can return stale bytes after a short packet in the middle of a submission - do not use for anything that interprets the data** (see below). |
 | `EvtCam_StreamResync()` | Recover a wedged stream (endpoint halt clear + sequence reset). |
 | `EvtCam_WriteReg()` / `EvtCam_ReadReg()` | Raw register access over the command channel. |
 | `EvtCam_InfoCmd()` | Raw info command + reply drain. |
@@ -55,11 +56,11 @@ own, e.g. to decode a recording. `evt3_accum` sits on top of `evt3_decode`
 
 | Function / type | Purpose |
 |---|---|
-| `Evt3Decoder` | All decoder state (current y, x base + polarity for vector words, the running timeline, counters). One per stream. |
+| `Evt3Decoder` | All decoder state (current y, x base + polarity for vector words, TIME_HIGH/TIME_LOW, counters). One per stream. |
 | `Evt3_Init(&dec)` | Zero the state. Call at every stream start (the sensor timeline restarts with `EvtCam_InitSequence()`). |
 | `Evt3_Decode(&dec, buf, len, ring, mask, &head)` | Decode `len` bytes (even, word-aligned). Writes each event to `ring[(head++) & mask]` and returns how many were produced. State persists across calls, so feed it in any word-aligned chunks. |
 | `Evt3Event` | `{ uint32_t t; x (16 bit); yp (16 bit) }`. `t` is 24-bit sensor microseconds; `yp` has y in bits 10:0 and polarity in bit 15 (1 = ON). `.xy` reads/writes x and yp as one 32-bit word. |
-| `Evt3Stats` (`dec.st`) | Monotonic counters: events, ON events, out-of-range drops, stream markers, timeline back-steps, resyncs, wraps. Diff two snapshots for rates. `backMaxUs` is a running max you may reset per interval. |
+| `Evt3Stats` (`dec.st`) | Monotonic counters: events, ON events, out-of-range drops, stream markers, timestamp back-steps (should be 0), wraps, and the integrity measures described below. Diff two snapshots for rates. `backMaxUs` is a running max you may reset per interval. |
 | `Evt3_DecodeRef(...)` | Straightforward reference implementation with the same signature. Ground truth for testing; about 2x slower. |
 
 ## EVT3 decoder: usage
@@ -98,38 +99,50 @@ scene (about 14 MB/s, 2.6M events/s is roughly 20% of the core). The fast body
 is built at `-O2` regardless of the project's optimisation level. It matches
 `Evt3_DecodeRef` bit for bit; if you change either, re-run the check below.
 
-**Timestamps: read this before using `t`.**
-- `t` is a running 24-bit microsecond timeline (wraps every 16.7 s; compare
-  with signed 24-bit differences, e.g. `(int32_t)((a - b) << 8) >> 8`).
-- It is **not monotonic**. Every ~4 ms the stream steps back, mostly by
-  0.25-0.65 ms with a tail out to ~3 ms. A consumer that windows by time needs
-  **a few ms of reorder allowance** (the accumulator example uses 2.5 ms and
-  measured a needed lag of 1.3-1.8 ms on a busy scene, occasionally more);
-  do not assume events arrive in time order.
-- It is built from the steps between `TIME_LOW` words, *not* from
-  `(TIME_HIGH<<12)|TIME_LOW`: this camera's `TIME_HIGH` repeats constantly and
-  increments up to ~0.5 ms before `TIME_LOW` wraps, which would put events in
-  the wrong 4096 us slot at every boundary. `TIME_HIGH` only syncs and resyncs
-  the timeline (`EVT3_RESYNC_*` in the header). A step is only known modulo
-  4096 us, so mid-size ones (`EVT3_AMBIG_*`, 512-3584 us) are decided by which
-  reading lies nearer the `TIME_HIGH`-derived time.
-- The stream can also contain **gaps of whole 4096 us periods** (`TIME_HIGH`
-  jumps by N while `TIME_LOW` carries on; seen at stream start, and once
-  measured as 12 periods = ~49 ms). Only `TIME_HIGH` shows them; the decoder
-  resyncs immediately.
-- **Known limitation, not fixed:** around period boundaries the timeline can
-  end up one 4096 us period ahead of or behind `TIME_HIGH` and stay wrong until
-  the persistence rule resyncs it (12 consecutive `TIME_HIGH` words). Measured:
-  roughly 10-15 resyncs per second and, in the worst seconds on a busy scene,
-  of the order of 0-1% of events in the wrong 4 ms slot. Windows much shorter
-  than ~4 ms will see it; 33 ms windows mostly hide it. `Evt3Stats.resyncs`,
-  `.hDiff` (TIME_HIGH vs timeline) and `.ambig` measure it. I did not find the
-  boundary-case cause.
+**Read the stream with `EvtCam_StreamReadSafe()`, and know why.** The multi-packet
+`EvtCam_StreamRead/ReadEx` submissions can return stale bytes from an earlier fill
+of the buffer after a short packet in the middle of a read (a bug documented in
+`evt3_camera.c`). Those bytes are valid-looking old EVT3 words, so downstream they
+look like sensor behaviour: `TIME_LOW` stepping back or jumping by milliseconds,
+`TIME_HIGH` going backwards, whole-period gaps, and event counts that disagree with
+the sensor's own. Measured on hardware with 8-packet `ReadEx` reads: about 7% of the
+packet boundaries inside a read were timestamp-discontinuous (0.0% between separate
+reads), only 92.5% of the sensor's E014 event-count reports matched the decoded
+count, and 0.33% of events were unaccounted for. With `ReadSafe` (or one packet per
+read): 0 back-steps, 0 timestamp errors in 6M `TIME_LOW` words, 99.999% of counts
+exact. **If your timestamps look non-monotonic, first check how you read the stream.**
 
-**Stream markers (`0xE` words).** `E0FF` is a per-timestamp-group marker (very
-frequent); `E014`+`E016` is a 5-word record pair (each followed by an `Fxxx
-F000 7000` payload) at which the timeline steps back. The decoder counts them
-and skips the payload; what the payload means is unknown.
+**Timestamps.**
+- `t` is a 24-bit microsecond time (wraps every 16.7 s; compare with signed 24-bit
+  differences, e.g. `(int32_t)((a - b) << 8) >> 8`). It is exactly what the EVT3 spec
+  and Prophesee's own decoder define: the last `TIME_HIGH` joined with `TIME_LOW`
+  (`TIME_LOW` reset to 0 when `TIME_HIGH` changes, as in OpenEB). `TIME_HIGH` repeats
+  every 16 us, so silences need no special handling. No accumulation, resync or
+  reorder logic.
+- On a **clean** stream it is monotonic: 0 back-steps, 0 one-period errors. Do not add
+  a reorder buffer to compensate for back-steps a clean stream does not have.
+- **Do not "repair" timestamps in the decoder.** I once built a step-accumulating
+  timeline with ambiguity and resync rules to cope with back-steps and gaps that turned
+  out to be stale bytes from the multi-packet read bug (above); it also misread real
+  silences as backward steps, and was removed. If `Evt3Stats.backSteps` or `lagBand`
+  is non-zero, suspect the transport first.
+- **Quality measures** in `Evt3Stats`, all ~0 on a clean stream: `backSteps` /
+  `backMaxUs`, `lagBand / tlWords` (timestamps 3.5-4.7 ms behind the newest seen), and
+  `cntExact / cntNear / cntFar` (the sensor's `E014` count vs events decoded between
+  markers). The last was exact (99.999%) when `E014` markers came every ~200 us, but is
+  **not reliable** on a bursty scene where `E014` came only ~100 times a second and its
+  count was consistently smaller than mine (e.g. 430 vs 8356) - cause not investigated.
+- **Not yet verified:** `EvtCam_StreamReadSafe()` at high data rates. The clean runs so far
+  were up to ~2M events/s (earlier, quiet) and ~250k events/s / 1 MB/s (bursty). The two
+  earlier attempts to fix the multi-packet read collapsed throughput at high rates; the
+  back-to-back single-packet approach may or may not sustain 20+ MB/s. Measure it.
+
+**Stream markers (`0xE` words).** `E014` = `MASTER_IN_CD_EVENT_COUNT` and `E016` =
+`MASTER_RATE_CONTROL_CD_EVENT_COUNT` (Prophesee OpenEB `evt3_event_types.h`): each is
+followed by `F<lo12> F<mid12> 7<hi4>` carrying a 28-bit count of CD events (before /
+after the rate controller; equal with ERC off). The decoder parses `E014` and checks it
+against its own event count. `E0FF` is very frequent (about one per timestamp group)
+and undocumented; it is counted and skipped.
 
 **Checking a change.** Decode a real buffer and a synthetic one with both
 `Evt3_DecodeRef` and `Evt3_Decode` from a fresh state, then compare the
@@ -175,10 +188,12 @@ Acc_Consume(ring, RING - 1, head0, n);   /* may call OnFrame */
   16.7 s timestamp wrap needs no special handling.
 - Two frame buffers ping-pong: frame A is current, B receives events that fall
   in the slack region after A's end. A is closed (and `onFrame` called) only when
-  an event arrives at least `window + slack` past its start. That is what makes
-  the decoder's out-of-order timestamps (see above) land in the right frame:
-  choose `slackUs` at least as large as the reorder you see (`gAcc.lagMaxUs`
-  reports it; 2500 us covered this camera's typical 1.3-1.8 ms).
+  an event arrives at least `window + slack` past its start, so events that are
+  slightly out of order still land in the right frame. On a clean stream (read
+  with `EvtCam_StreamReadSafe`, see the decoder section) the timestamps are
+  monotonic and `gAcc.lagMaxUs` reads 0, so the slack is only a safety margin;
+  it was set to 2500 us while corrupted reads made events look up to 1.3-3 ms
+  out of order. `lagMaxUs` reports what your stream actually needs.
 - Events older than the open frame (later than the slack allows) are dropped and
   counted in `gAcc.late`, with `lateMaxUs` giving how late.
 - **Frames only close when events arrive.** In a silent scene no frame is
@@ -256,10 +271,10 @@ EvtCam_StartStream();
 
 uint8_t buf[8192];
 uint32_t len = 0, gotPkts = 0;
-/* spin budget is a TOTAL per call and must scale with packets:
-   2,000,000 * packets / 32. A tiny value (e.g. 5000) abandons reads mid-burst
-   and the stream wedges into a permanent timeout storm. */
-EvtCam_StreamReadEx(buf, 8, 1, &len, &gotPkts, 2000000UL * 8 / 32);   /* poll in a loop */
+/* spin budget is a TOTAL per call (split per packet) and must scale with
+   packets: 2,000,000 * packets / 32. A tiny value (e.g. 5000) abandons reads
+   mid-burst and the stream wedges into a permanent timeout storm. */
+EvtCam_StreamReadSafe(buf, 8, &len, &gotPkts, 2000000UL * 8 / 32);   /* poll in a loop */
 
 EvtCam_StopStream();
 /* to start again: EvtCam_InitSequence() then EvtCam_StartStream() again -
