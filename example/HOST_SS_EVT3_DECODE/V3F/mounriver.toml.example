@@ -1,0 +1,22 @@
+# Copy to mounriver.toml (which git ignores) and edit for this machine.
+[mounriver]
+home = "C:\\MounRiver\\MounRiver_Studio2"            # MounRiver Studio 2 install folder
+target = "CH32H417"
+# Pin GCC12: without an existing makefile to match a compiler prefix against, auto-detect can pick a newer
+# installed GCC (GCC15) that this project has not been verified with.
+toolchain = "C:\\MounRiver\\MounRiver_Studio2\\resources\\app\\resources\\win32\\components\\WCH\\Toolchain\\RISC-V Embedded GCC12\\bin"
+# The 32-bit (x86) wlink build works WITH WCH's official driver (no WinUSB/Zadig swap). Give its full path,
+# or leave this line out to use `wlink` from PATH.
+programmer = "C:\\path\\to\\wlink.exe"
+
+[build]
+jobs = 4
+
+[flash]
+# Single merged image produced by tools/merge.sh after building both cores. Flashing the two images
+# separately does NOT work reliably.
+artifact = "..\\tools\\Merge.Bin"
+address = "0x08000000"
+
+[serial]
+baud = 921600

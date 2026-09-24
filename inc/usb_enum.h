@@ -666,10 +666,10 @@ extern UINT8 U30HostCtrlTransfer( PUINT8 ReqBuf, PUINT8 DatBuf, PUINT16 RetLen )
  * this package: nothing here or in evt3_camera.c calls either (the camera
  * driver does its own manual enumeration via the individual primitives
  * above), and U30HSOT_Enumerate's own body calls U30HOST_MS_CofDescrAnalyse,
- * a mass-storage-specific function that lives in HOST_SS_ACCESS_SECTOR's
- * ch32h417_udisk.c and has no business in a camera driver package. */
+ * a mass-storage-specific function that lives in the earlier
+ * firmware's mass-storage code (not part of this repo) and has no business in a camera driver package. */
 
-/* Moved here from ch32h417_udisk.h (HOST_SS_ACCESS_SECTOR) - see usb_enum.c's
+/* Moved here from the earlier firmware's ch32h417_udisk.h - see usb_enum.c's
  * own comment on U30HOST_Issue_Bulk for why. */
 extern uint8_t U30HOST_Issue_Bulk( uint8_t EndpNum, uint8_t *SeqNum, uint8_t PacketNum, uint8_t *pDatBuf, UINT32 *pSize, uint8_t Type, uint8_t BrustNum );
 

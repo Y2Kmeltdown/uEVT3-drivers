@@ -11,7 +11,7 @@
  *   ("Rust l.NNN" comments below point at lines in that file, revision
  *    as checked out in neuromorphic-drivers/)
  *
- * Extracted from HOST_SS_ACCESS_SECTOR's Common/ch32h417_camera.c - this
+ * Extracted from an earlier all-in-one firmware (not part of this repo) - this
  * is the driver half only (app/board glue - UART command loop, SD mount,
  * stack diagnostics - stays with each consuming project, not here).
  *******************************************************************************/
@@ -540,7 +540,7 @@ uint8_t EvtCam_StreamIn(uint8_t *buf, uint32_t *len, uint32_t spinLimit)
  *          bogus timestamp jumps, TIME_HIGH going backwards and unmatched
  *          event counts downstream; see EvtCam_StreamReadSafe's comment. ***
  *
- *          KNOWN BUG (PLAN.md Phase 8; the two fixes tried inside this
+ *          KNOWN BUG (the development notes, Phase 8; the two fixes tried inside this
  *          function's single multi-packet submission collapsed throughput,
  *          the back-to-back single-packet approach does not): this
  *          length formula assumes every packet before the last was a
@@ -641,13 +641,13 @@ uint8_t EvtCam_StreamReadEx(uint8_t *buf, uint8_t packets, uint8_t burst,
      * same settled instant as the received count it is paired with, not
      * a torn snapshot. This tail is reached far more often during quiet
      * periods (more NRDY stalling makes it more likely a request doesn't
-     * fully complete within spinLimit) - see PLAN.md Phase 8 for the
+     * fully complete within spinLimit) - see the Phase 8 development notes for the
      * corruption this is suspected to cause and why the settle check is
      * hypothesized rather than confirmed. */
     {
         /* Widened from 1000: a genuinely rare, periodic single-word glitch
-         * (fixed, repeating values, not random torn-read noise - PLAN.md
-         * Phase 8) survived the first settle-check attempt, recurring at
+         * (fixed, repeating values, not random torn-read noise - the Phase 8
+         * development notes) survived the first settle-check attempt, recurring at
          * roughly the per-second status-line EvtCam_Log()'s cadence. A
          * polling/busy-wait printf over UART can stall the whole
          * Rec_Record() loop (including USB polling) for over a
@@ -1090,7 +1090,7 @@ static const CamRegWrite camTabShutdown[] = {
  *          this is the only real end condition, maxPackets is just a
  *          safety cap). Called once per EvtCam_InitSequence() (via
  *          Camera_DrainStream, the small-cap wrapper below), which now
- *          runs on every 's' (PLAN.md Phase 7/6 - re-running the full
+ *          runs on every 's' (development notes, Phase 7/6 - re-running the full
  *          init, not a lightweight restart, turned out to be the correct
  *          fix once it became clear the sensor's own timestamp counter
  *          is free-running and only a full stop->destroy->init actually

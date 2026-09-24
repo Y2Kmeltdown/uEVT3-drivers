@@ -2,12 +2,14 @@
 
 CH32H417 USB3 SuperSpeed host driver for a Prophesee IMX636/IMX646-based event
 camera (specifically verified against an IDS uEye XCP-E/XLS-E), extracted from
-the `HOST_SS_ACCESS_SECTOR` project so it can be reused with minimal config in
+an earlier all-in-one firmware (HOST_SS_ACCESS_SECTOR, not part of this repo) so it can be reused with minimal config in
 other projects that just need "drive this camera over USB3" without pulling in
 SD recording, Ethernet, an IPC mailbox, or anything else that project also
 happens to do.
 
 ## What's in here
+
+**A complete working application is in [`example/`](example/README.md)** (dual-core: V3F reads USB, V5F decodes and displays).
 
 ```
 inc/
@@ -184,12 +186,12 @@ and undocumented; it is counted and skipped.
 **Checking a change.** Decode a real buffer and a synthetic one with both
 `Evt3_DecodeRef` and `Evt3_Decode` from a fresh state, then compare the
 returned ring contents, the final `Evt3Decoder` struct (`memcmp`) and the head.
-`HOST_SS_EVT3_DECODE/V5F/User/main.c` (`RunBench`, `SynthFixture`) does exactly
+`example/HOST_SS_EVT3_DECODE/V5F/User/main.c` (`RunBench`, `SynthFixture`) does exactly
 this on each stream start and prints `[BENCH] ... matches ref`; copy it.
 
 ## Reading on the second core (V3F reads, V5F decodes) - measured
 
-`HOST/HOST_SS_EVT3_DECODE` splits the work across the two cores so that decode and display can never
+`example/HOST_SS_EVT3_DECODE` splits the work across the two cores so that decode and display can never
 pause the USB reads (the cause of the collapse in the section above):
 
 ```
@@ -202,7 +204,7 @@ camera --USB3--> [V3F: EvtCam_StreamIn, nothing else] --> 256 x 1 KB slot ring -
 - **V5F** consumes slots, and sends commands (start, stop, biases, rate limit) through a control block.
 - The ring and control block live in the chip's inter-core shared RAM (`0x200C0000-0x20180000`, zero wait
   states for both cores) at `0x2013F000`; the V3F linker script stops V3F's own RAM there. Definitions:
-  `HOST_SS_EVT3_DECODE/Common/Common/shared_ring.h` (each field has one writer; single producer / single
+  `example/HOST_SS_EVT3_DECODE/Common/Common/shared_ring.h` (each field has one writer; single producer / single
   consumer, so no locks, only a `fence` before publishing an index).
 - V3F must not use the UART, so its driver messages go through `EvtCam_SetLogHook()` into a text ring that
   V5F prints.
@@ -310,7 +312,7 @@ Acc_Consume(ring, RING - 1, head0, n);   /* may call OnFrame */
 - **Frames only close when events arrive.** In a silent scene no frame is
   emitted, and long silences are skipped in O(1) (`framesSkipped`) rather than
   producing empty frames. A display therefore needs its own idle timer (see
-  `HOST_SS_EVT3_DECODE/V5F/User/frame_view.c`, `View_Tick`).
+  `example/HOST_SS_EVT3_DECODE/V5F/User/frame_view.c`, `View_Tick`).
 - The callback runs synchronously inside `Acc_Consume`, on the caller's
   context: keep it short, or hand the frame off. There is one accumulator
   instance (module-level state).
@@ -331,10 +333,10 @@ version is kept as `Acc_ConsumeV0` (and the new one is also built as
 `Acc_ConsumeV1_Os` / `Acc_ConsumeV1_O2`) together with `Acc_Checksum()`, so the
 equivalence of two implementations can be checked: run each from `Acc_Init` on
 the same events and compare checksums (see `RunAccBench` in
-`HOST_SS_EVT3_DECODE/V5F/User/main.c`, which also exercises frame closes and
+`example/HOST_SS_EVT3_DECODE/V5F/User/main.c`, which also exercises frame closes and
 the late-event path by using zero slack and a tiny window).
 
-**Worked application.** `HOST_SS_EVT3_DECODE/V5F/User/` is a complete example:
+**Worked application.** `example/HOST_SS_EVT3_DECODE/V5F/User/` is a complete example:
 `main.c` (stream loop, UART commands, `APP_MODE` debug/frame build switch) and
 `frame_view.c` (a live 80x20 ASCII view of the accumulated frames at 15 fps
 over an interrupt-driven UART queue).
@@ -415,5 +417,5 @@ followed by a huge jump instead of a clean stream.
   attempt fail at" is deliberately **not** part of this driver -
   `EvtCam_InitSequence()`/`EvtCam_StartStream()` already return a status
   code directly; a consumer wanting a sticky "last error" needs to track
-  that itself around its own call sites (see `HOST_SS_ACCESS_SECTOR`'s
-  `Camera_Main()` for a worked example).
+  that itself around its own call sites (the `example/` application does
+  this in its V3F `StartAndStream()`).

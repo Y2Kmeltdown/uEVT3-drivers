@@ -18,10 +18,9 @@
  * lock out the debug probe. The camera is SuperSpeed-only, USB2 is not
  * needed.
  *
- * Extracted from HOST_SS_ACCESS_SECTOR's Common/ch32h417_camera.c/.h - see
- * that project's app-half (Camera_Main, the UART command loop, stack
- * diagnostics) for a worked example of driving this API from a real
- * application main loop.
+ * Extracted from an earlier all-in-one firmware (not part of this repo).
+ * See example/ for a worked application that drives this API (dual-core:
+ * V3F reads the stream, V5F decodes it).
  *******************************************************************************/
 
 #ifndef __EVT3_CAMERA_H
@@ -56,7 +55,7 @@ extern "C" {
  * 1023 us); ErcTdTargetEventRate is a 22-bit field (max ~4.19M events/
  * period). The driver provides NO default limit - the application sets
  * gCamErcMaxEvents (below); 0 = ERC off (no rate limit,
- * chosen at runtime). HOST_SS_ACCESS_SECTOR used 10000 (~10M ev/s at a
+ * chosen at runtime). The earlier firmware this came from used 10000 (~10M ev/s at a
  * 1000 us reference), tuned to its own pipeline. */
 #define CAM_ERC_REFERENCE_US     1000     /* ErcReferencePeriod duration, max 1023 */
 
@@ -185,7 +184,7 @@ extern volatile uint32_t gCamErcMaxEvents;
  * timeout if the camera isn't actually enumerated). */
 uint8_t EvtCam_SetBiasesLive(uint8_t diffOn, uint8_t diff, uint8_t diffOff, uint8_t refr);
 
-/* NOTE: HOST_SS_ACCESS_SECTOR's app-half (Camera_Main) tracks "which stage
+/* NOTE: the application (the earlier firmware did) tracks "which stage
  * did the last start attempt fail at" (Camera_GetLastStartStage/Err) as
  * its OWN bookkeeping around its calls to EvtCam_InitSequence()/
  * EvtCam_StartStream() - it's not something this driver tracks

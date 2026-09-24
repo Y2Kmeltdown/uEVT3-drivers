@@ -26,7 +26,7 @@ uint8_t   gDeviceUsbType = 0;												    /* USB connection status��0x01-
 #define DEF_WAIT_USB_TOUT_200US     1000
 #define DEF_CTRL_TRANS_TIMEOVER_CNT 60000                						/* Control transmission delay timing */
 
-/* Moved here from HOST_SS_ACCESS_SECTOR's Common/CH32H417UFI.c - a trivial
+/* Moved here from the earlier firmware's CH32H417UFI.c - a trivial
  * wrapper the vendor's enumeration code calls throughout this file (and
  * evt3_camera.c), that happened to live in the mass-storage demo file
  * rather than here. */
@@ -621,7 +621,7 @@ uint8_t U30HOST_CofDescrAnalyse( uint8_t *pbuf )
 	}
 }
 
-/* Moved here from ch32h417_udisk.c (HOST_SS_ACCESS_SECTOR) - it's generic
+/* Moved here from the earlier firmware's ch32h417_udisk.c - it's generic
  * USB3 bulk-transfer plumbing (raw USBSSH TX/RX register handling), not
  * mass-storage-specific despite where the original vendor example put it.
  * The camera driver's own command-channel I/O (Camera_CmdOut/CmdIn) calls
