@@ -34,8 +34,13 @@
 extern "C" {
 #endif
 
-#define CAM_VID             0x1409  /* IDS Imaging Development Systems */
-#define CAM_PID             0x8E00  /* uEye XCP-E / XLS-E              */
+/* Devices EvtCam_Enumerate() accepts (table in evt3_camera.c). All are cameras that speak the Prophesee
+ * EVK4 protocol (the one this driver was ported from: the neuromorphic-drivers `prophesee_evk4` device
+ * lists these same IDs). ONLY the IDS uEye XCP-E has been run on hardware with this driver; the others are
+ * accepted on the strength of that shared protocol and are untested here. A different sensor generation or
+ * a USB3 Vision/GenICam camera will not work: this is the vendor protocol, not U3V. */
+#define CAM_VID             0x1409  /* IDS Imaging Development Systems (verified on hardware) */
+#define CAM_PID             0x8E00  /* uEye XCP-E / XLS-E                                     */
 #define CAM_DEV_ADDR        0x08    /* address we assign                */
 
 #define CAM_EP_STREAM       0x01    /* 0x81 IN  - EVT3 event stream    */

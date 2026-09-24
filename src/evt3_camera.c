@@ -49,6 +49,16 @@ static uint8_t  strBuf[1024] __attribute__((aligned(4)));   /* one SS bulk packe
 /* 5-bit bulk transaction sequence numbers, one per endpoint/direction. */
 static uint8_t  seqStream, seqCmdOut, seqCmdIn;
 
+/* USB IDs of the cameras this driver accepts. Only the first row has been verified on hardware. */
+typedef struct { uint16_t vid, pid; const char *name; } CamId;
+static const CamId camIds[] = {
+    { 0x1409, 0x8E00, "IDS uEye XCP-E / XLS-E (verified)" },
+    { 0x04B4, 0x00F4, "Prophesee EVK4 (untested)" },
+    { 0x04B4, 0x00F5, "Prophesee EVK4 (untested)" },
+    { 0x31F7, 0x0003, "SilkyEvCam HD (untested)" },
+    { 0x31F7, 0x0004, "SilkyEvCam HD Lite (untested)" },
+};
+
 /* Parsed descriptor info. */
 static uint8_t  camCfgValue;
 static uint8_t  camStrMfgr, camStrProduct;
@@ -206,10 +216,14 @@ uint8_t EvtCam_Enumerate(void)
         uint16_t vid = camBuf[8]  | (camBuf[9]  << 8);
         uint16_t pid = camBuf[10] | (camBuf[11] << 8);
         EvtCam_Log("[CAM] VID:PID = %04x:%04x\r\n", vid, pid);
-        if (vid != CAM_VID || pid != CAM_PID) {
-            EvtCam_Log("[CAM] not an IDS XCP-E, giving up\r\n");
+        uint32_t k;
+        for (k = 0; k < sizeof(camIds) / sizeof(camIds[0]); k++)
+            if (vid == camIds[k].vid && pid == camIds[k].pid) break;
+        if (k == sizeof(camIds) / sizeof(camIds[0])) {
+            EvtCam_Log("[CAM] unsupported USB device (not an EVK4-protocol camera), giving up\r\n");
             return USB_INT_DISK_ERR;
         }
+        EvtCam_Log("[CAM] device: %s\r\n", camIds[k].name);
         camStrMfgr    = camBuf[14];
         camStrProduct = camBuf[15];
     }

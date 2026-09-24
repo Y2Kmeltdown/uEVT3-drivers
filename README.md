@@ -7,6 +7,20 @@ other projects that just need "drive this camera over USB3" without pulling in
 SD recording, Ethernet, an IPC mailbox, or anything else that project also
 happens to do.
 
+## Supported cameras
+
+`EvtCam_Enumerate()` accepts the USB IDs in the `camIds[]` table (`src/evt3_camera.c`): all cameras that speak the
+Prophesee EVK4 vendor protocol, which this driver was ported from.
+
+| Camera | USB ID | Status |
+|---|---|---|
+| IDS uEye XCP-E / XLS-E | 1409:8E00 | verified on hardware |
+| Prophesee EVK4 | 04B4:00F4, 04B4:00F5 | accepted, untested |
+| SilkyEvCam HD / HD Lite | 31F7:0003, 31F7:0004 | accepted, untested |
+
+The sensor must report IMX636 or IMX646. Cameras with the same sensor but a USB3 Vision / GenICam interface use a
+different protocol and are not supported. To add a device that does speak this protocol, add a row to `camIds[]`.
+
 ## What's in here
 
 **A complete working application is in [`example/`](example/README.md)** (dual-core: V3F reads USB, V5F decodes and displays).
