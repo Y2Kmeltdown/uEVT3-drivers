@@ -155,6 +155,12 @@ static void AdvanceTo(uint32_t t)
 #undef ACC_NAME
 #pragma GCC pop_options
 
+/* Fused decode + accumulate (single pass over the raw words): see evt3_accum_fused_impl.h. */
+#pragma GCC push_options
+#pragma GCC optimize("O2")
+#include "evt3_accum_fused_impl.h"
+#pragma GCC pop_options
+
 /* FNV-1a over both frame buffers and all state: two runs that produce the same
  * checksum produced the same frames and statistics. */
 uint32_t Acc_Checksum(void)

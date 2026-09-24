@@ -56,6 +56,13 @@ void Acc_Init(uint32_t windowUs, uint32_t slackUs, AccFrameFn onFrame);
 /* Consume n events from the decoder ring, starting at ring index head0. */
 void Acc_Consume(const Evt3Event *ring, uint32_t mask, uint32_t head0, uint32_t n);
 
+/* Decode `len` bytes of EVT3 (whole 16-bit words) and accumulate the events in ONE pass, with no event
+ * ring: the fast path (see evt3_accum_fused_impl.h). Same frames and statistics as
+ * Evt3_Decode() + Acc_Consume(), but it does not maintain the decoder's diagnostics (timestamp-quality
+ * counters, E014 event-count check). Uses `d` for the decoder state, so do not mix it with Evt3_Decode()
+ * on the same stream if you care about those diagnostics. Returns the events decoded. */
+uint32_t Acc_DecodeConsume(Evt3Decoder *d, const uint8_t *buf, uint32_t len);
+
 /* Benchmark / equivalence support: the original single-function consumer, the
  * restructured one at -Os and at -O2, and a checksum of all accumulator state. */
 void Acc_ConsumeV0(const Evt3Event *ring, uint32_t mask, uint32_t head0, uint32_t n);

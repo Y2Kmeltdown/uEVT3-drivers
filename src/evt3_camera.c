@@ -20,6 +20,26 @@
 #include <string.h>
 #include "evt3_camera.h"
 #include "debug.h"          /* Delay_Us / Delay_Ms */
+#include <stdarg.h>
+
+/* Driver messages go through here: to printf() by default, or to the hook set with
+ * EvtCam_SetLogHook() (a core with no UART of its own can forward them elsewhere). */
+static void (*sLogHook)(const char *msg);
+void EvtCam_SetLogHook(void (*hook)(const char *msg)) { sLogHook = hook; }
+
+static void EvtCam_Log(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    if (sLogHook) {
+        char line[112];
+        vsnprintf(line, sizeof(line), fmt, ap);
+        sLogHook(line);
+    } else {
+        vprintf(fmt, ap);
+    }
+    va_end(ap);
+}
 
 /* Buffers used with the USBSS DMA must be 4-byte aligned. */
 static uint8_t  camBuf[512]  __attribute__((aligned(4)));
@@ -173,21 +193,21 @@ uint8_t EvtCam_Enumerate(void)
     USBSSH->USB_CONTROL &= 0x00ffffff;              /* address 0 */
     mDelaymS(1);
     status = U30HOST_SetAddress(CAM_DEV_ADDR);
-    printf("[CAM] SetAddress=%02x\r\n", status);
+    EvtCam_Log("[CAM] SetAddress=%02x\r\n", status);
     if (status != USB_INT_SUCCESS) return status;
     mDelaymS(10);
 
     /* --- Device Descriptor ------------------------------------------- */
     len = 0x12;
     status = U30OST_GetDeviceDescr(camBuf, &len);
-    if (status != USB_INT_SUCCESS) { printf("[CAM] GetDevDescr err %02x\r\n", status); return status; }
+    if (status != USB_INT_SUCCESS) { EvtCam_Log("[CAM] GetDevDescr err %02x\r\n", status); return status; }
 
     {
         uint16_t vid = camBuf[8]  | (camBuf[9]  << 8);
         uint16_t pid = camBuf[10] | (camBuf[11] << 8);
-        printf("[CAM] VID:PID = %04x:%04x\r\n", vid, pid);
+        EvtCam_Log("[CAM] VID:PID = %04x:%04x\r\n", vid, pid);
         if (vid != CAM_VID || pid != CAM_PID) {
-            printf("[CAM] not an IDS XCP-E, giving up\r\n");
+            EvtCam_Log("[CAM] not an IDS XCP-E, giving up\r\n");
             return USB_INT_DISK_ERR;
         }
         camStrMfgr    = camBuf[14];
@@ -198,16 +218,16 @@ uint8_t EvtCam_Enumerate(void)
     /* --- Configuration Descriptor ------------------------------------ */
     len = 0;
     status = U30HOST_GetConfigDescr(camBuf, &len);
-    if (status != USB_INT_SUCCESS) { printf("[CAM] GetCfgDescr err %02x\r\n", status); return status; }
+    if (status != USB_INT_SUCCESS) { EvtCam_Log("[CAM] GetCfgDescr err %02x\r\n", status); return status; }
 
     status = Camera_ParseConfig(camBuf, len);
-    printf("[CAM] cfg=%d parse=%02x (EP 0x81/0x02/0x82 %s)\r\n",
+    EvtCam_Log("[CAM] cfg=%d parse=%02x (EP 0x81/0x02/0x82 %s)\r\n",
            camCfgValue, status, status == USB_INT_SUCCESS ? "ok" : "MISSING");
     if (status != USB_INT_SUCCESS) return status;
 
     /* --- Set Configuration ------------------------------------------- */
     status = U30HOST_SetConfig(camCfgValue);
-    printf("[CAM] SetConfig=%02x\r\n", status);
+    EvtCam_Log("[CAM] SetConfig=%02x\r\n", status);
     if (status != USB_INT_SUCCESS) return status;
     mDelaymS(5);
 
@@ -220,19 +240,19 @@ uint8_t EvtCam_Enumerate(void)
         uint8_t setup[8] = { 0x80, 0x06, 0x00, 0x03, 0x00, 0x00, 0xFF, 0x00 };
         status = Camera_CtrlRead(setup, camBuf, 0xFF);
         if (status == USB_INT_SUCCESS && camBuf[0] >= 4)
-            printf("[CAM] LANGID = %02x%02x\r\n", camBuf[3], camBuf[2]);
+            EvtCam_Log("[CAM] LANGID = %02x%02x\r\n", camBuf[3], camBuf[2]);
     }
     if (camStrMfgr && Camera_GetString(camStrMfgr, str, sizeof(str)) == USB_INT_SUCCESS)
-        printf("[CAM] Manufacturer: %s\r\n", str);
+        EvtCam_Log("[CAM] Manufacturer: %s\r\n", str);
     if (camStrProduct && Camera_GetString(camStrProduct, str, sizeof(str)) == USB_INT_SUCCESS)
-        printf("[CAM] Product: %s\r\n", str);
+        EvtCam_Log("[CAM] Product: %s\r\n", str);
 
     /* --- Identity: sensor type (vendor request 0x72) ------------------ */
     {
         uint8_t setup[8] = { 0xC0, 0x72, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00 };
         status = Camera_CtrlRead(setup, camBuf, 2);
-        if (status != USB_INT_SUCCESS) { printf("[CAM] sensor-type req err %02x\r\n", status); return status; }
-        printf("[CAM] sensor type = 0x%02x (%s)\r\n", camBuf[0],
+        if (status != USB_INT_SUCCESS) { EvtCam_Log("[CAM] sensor-type req err %02x\r\n", status); return status; }
+        EvtCam_Log("[CAM] sensor type = 0x%02x (%s)\r\n", camBuf[0],
                camBuf[0] == CAM_SENSOR_IMX636 ? "IMX636" :
                camBuf[0] == CAM_SENSOR_IMX646 ? "IMX646" : "UNKNOWN");
         if (camBuf[0] != CAM_SENSOR_IMX636 && camBuf[0] != CAM_SENSOR_IMX646)
@@ -244,18 +264,18 @@ uint8_t EvtCam_Enumerate(void)
         memset(cmdBuf, 0, sizeof(cmdBuf));
         cmdBuf[0] = 0x72;
         status = Camera_CmdOut(cmdBuf, 8);
-        if (status != USB_INT_SUCCESS) { printf("[CAM] serial cmd out err %02x\r\n", status); return status; }
+        if (status != USB_INT_SUCCESS) { EvtCam_Log("[CAM] serial cmd out err %02x\r\n", status); return status; }
         l32 = 0;
         status = Camera_CmdIn(cmdBuf, &l32);
-        if (status != USB_INT_SUCCESS) { printf("[CAM] serial cmd in err %02x\r\n", status); return status; }
+        if (status != USB_INT_SUCCESS) { EvtCam_Log("[CAM] serial cmd in err %02x\r\n", status); return status; }
         if (l32 >= 12)
-            printf("[CAM] serial = %02X%02X%02X%02X (reply %lu bytes)\r\n",
+            EvtCam_Log("[CAM] serial = %02X%02X%02X%02X (reply %lu bytes)\r\n",
                    cmdBuf[11], cmdBuf[10], cmdBuf[9], cmdBuf[8], (unsigned long)l32);
         else
-            printf("[CAM] serial reply short (%lu bytes)\r\n", (unsigned long)l32);
+            EvtCam_Log("[CAM] serial reply short (%lu bytes)\r\n", (unsigned long)l32);
     }
 
-    printf("[CAM] Phase-1 identity OK (stream burst=%d, cmd burst=%d)\r\n",
+    EvtCam_Log("[CAM] Phase-1 identity OK (stream burst=%d, cmd burst=%d)\r\n",
            camBurstStream, camBurstCmd);
     return USB_INT_SUCCESS;
 }
@@ -628,7 +648,7 @@ uint8_t EvtCam_StreamReadEx(uint8_t *buf, uint8_t packets, uint8_t burst,
         /* Widened from 1000: a genuinely rare, periodic single-word glitch
          * (fixed, repeating values, not random torn-read noise - PLAN.md
          * Phase 8) survived the first settle-check attempt, recurring at
-         * roughly the per-second status-line printf()'s cadence. A
+         * roughly the per-second status-line EvtCam_Log()'s cadence. A
          * polling/busy-wait printf over UART can stall the whole
          * Rec_Record() loop (including USB polling) for over a
          * millisecond - comfortably longer than 1000 iterations of a
@@ -733,11 +753,11 @@ static uint8_t Camera_RunTable(const char *label, const CamRegWrite *tab, uint32
     uint32_t i;
     uint8_t  status, firstErr = USB_INT_SUCCESS;
 
-    printf("%s\r\n", label);
+    EvtCam_Log("%s\r\n", label);
     for (i = 0; i < count; i++) {
         status = EvtCam_WriteReg(tab[i].addr, tab[i].value);
         if (status != USB_INT_SUCCESS) {
-            printf("%s: row %lu (W 0x%05lX=0x%08lX) err %02x%s\r\n", label,
+            EvtCam_Log("%s: row %lu (W 0x%05lX=0x%08lX) err %02x%s\r\n", label,
                    (unsigned long)i, (unsigned long)tab[i].addr,
                    (unsigned long)tab[i].value, status,
                    ignoreErr ? " (ignored)" : "");
@@ -762,9 +782,9 @@ static void Camera_Verify(uint32_t addr, uint32_t expect, uint32_t cmpMask, cons
     uint8_t  status = EvtCam_ReadReg(addr, &val);
 
     if (status != USB_INT_SUCCESS)
-        printf("[CAM]   %s 0x%05lX read err %02x\r\n", name, (unsigned long)addr, status);
+        EvtCam_Log("[CAM]   %s 0x%05lX read err %02x\r\n", name, (unsigned long)addr, status);
     else
-        printf("[CAM]   %s 0x%05lX = 0x%08lX (expect 0x%08lX)%s\r\n", name,
+        EvtCam_Log("[CAM]   %s 0x%05lX = 0x%08lX (expect 0x%08lX)%s\r\n", name,
                (unsigned long)addr, (unsigned long)val, (unsigned long)expect,
                ((val & cmpMask) == (expect & cmpMask)) ? "" : "  MISMATCH");
 }
@@ -1057,7 +1077,7 @@ static const CamRegWrite camTabShutdown[] = {
 #define CAM_WR(a, v) do { \
         status = EvtCam_WriteReg((a), (v)); \
         if (status != USB_INT_SUCCESS) { \
-            printf("[CAM] init: W 0x%05lX=0x%08lX err %02x\r\n", \
+            EvtCam_Log("[CAM] init: W 0x%05lX=0x%08lX err %02x\r\n", \
                    (unsigned long)(a), (unsigned long)(v), status); \
             return status; \
         } \
@@ -1089,11 +1109,11 @@ static uint8_t Camera_DrainStreamEx(uint32_t maxPackets)
         if (len == 0) break;
         total += len;
         if ((i % 4000) == 3999) {
-            printf("[CAM] drain: %lu bytes so far (%lu packets)...\r\n",
+            EvtCam_Log("[CAM] drain: %lu bytes so far (%lu packets)...\r\n",
                    (unsigned long)total, (unsigned long)(i + 1));
         }
     }
-    printf("[CAM] drained %lu bytes from EP 0x81 (%lu packets)\r\n",
+    EvtCam_Log("[CAM] drained %lu bytes from EP 0x81 (%lu packets)\r\n",
            (unsigned long)total, (unsigned long)i);
     return USB_INT_SUCCESS;
 }
@@ -1114,25 +1134,25 @@ uint8_t EvtCam_InitSequence(void)
     uint32_t i, val;
 
     /* --- Handshake info commands (Rust l.303-348) -------------------- */
-    printf("[CAM] init: handshake\r\n");
+    EvtCam_Log("[CAM] init: handshake\r\n");
     for (i = 0; i < CAM_LEN(camInfoCmds); i++) {
         status = EvtCam_InfoCmd(camInfoCmds[i].bytes, camInfoCmds[i].len);
         if (status != USB_INT_SUCCESS) {
-            printf("[CAM] init: handshake cmd %lu err %02x\r\n", (unsigned long)i, status);
+            EvtCam_Log("[CAM] init: handshake cmd %lu err %02x\r\n", (unsigned long)i, status);
             return status;
         }
     }
 
     /* --- Factory bias reads (Rust l.350-366) -------------------------- */
-    printf("[CAM] init: factory biases\r\n");
+    EvtCam_Log("[CAM] init: factory biases\r\n");
     for (i = 0; i < CAM_LEN(camBiasAddrs); i++) {
         status = EvtCam_ReadReg(camBiasAddrs[i], &val);
         if (status != USB_INT_SUCCESS) {
-            printf("[CAM] init: factory bias read 0x%04lX err %02x\r\n",
+            EvtCam_Log("[CAM] init: factory bias read 0x%04lX err %02x\r\n",
                    (unsigned long)camBiasAddrs[i], status);
             return status;
         }
-        printf("[CAM]   bias 0x%04lX idac=0x%02lX (raw 0x%08lX)\r\n",
+        EvtCam_Log("[CAM]   bias 0x%04lX idac=0x%02lX (raw 0x%08lX)\r\n",
                (unsigned long)camBiasAddrs[i], (unsigned long)(val & 0xFF), (unsigned long)val);
     }
 
@@ -1161,11 +1181,11 @@ uint8_t EvtCam_InitSequence(void)
         Camera_RefreshRateLimit();
         ercPre = camTabErcPreOn;   ercPreN = CAM_LEN(camTabErcPreOn);
         ercPost = camTabErcPostOn; ercPostN = CAM_LEN(camTabErcPostOn);
-        printf("[CAM] init: erc on (~%lu ev/s cap, %luus period)\r\n",
+        EvtCam_Log("[CAM] init: erc on (~%lu ev/s cap, %luus period)\r\n",
                (unsigned long)((uint64_t)gCamErcMaxEvents * 1000000UL / CAM_ERC_REFERENCE_US),
                (unsigned long)CAM_ERC_REFERENCE_US);
     } else {
-        printf("[CAM] init: erc off (no rate limit)\r\n");
+        EvtCam_Log("[CAM] init: erc off (no rate limit)\r\n");
     }
     status = Camera_RunTable("[CAM] init: erc (pre)", ercPre, ercPreN, 0);
     if (status != USB_INT_SUCCESS) return status;
@@ -1178,17 +1198,17 @@ uint8_t EvtCam_InitSequence(void)
     if (status != USB_INT_SUCCESS) return status;
 
     /* --- Drain stale stream data (Rust l.783-796) --------------------- */
-    printf("[CAM] init: drain EP 0x81\r\n");
+    EvtCam_Log("[CAM] init: drain EP 0x81\r\n");
     status = Camera_DrainStream();
     if (status != USB_INT_SUCCESS) {
-        printf("[CAM] init: drain err %02x\r\n", status);
+        EvtCam_Log("[CAM] init: drain err %02x\r\n", status);
         return status;
     }
 
     /* --- Serial request again (Rust l.797-801) ------------------------ */
     status = EvtCam_InfoCmd(camCmdSerial, sizeof(camCmdSerial));
     if (status != USB_INT_SUCCESS) {
-        printf("[CAM] init: serial cmd err %02x\r\n", status);
+        EvtCam_Log("[CAM] init: serial cmd err %02x\r\n", status);
         return status;
     }
 
@@ -1213,7 +1233,7 @@ uint8_t EvtCam_InitSequence(void)
         CAM_WR(0x9100 + i * 4, 0x00000000);
 
     /* --- Verification readbacks (bring-up aid, not in the Rust code) --- */
-    printf("[CAM] init: verify\r\n");
+    EvtCam_Log("[CAM] init: verify\r\n");
     Camera_Verify(0xB020, 0x00002000, 0xFFFFFFFFUL, "MipiPacketSize");
     Camera_Verify(0xB028, 0x00000FA0, 0xFFFFFFFFUL, "MipiFramePeriod");
     Camera_Verify(0xB030, 0x00003E80, 0xFFFFFFFFUL, "MipiFrameBlanking");
@@ -1224,7 +1244,7 @@ uint8_t EvtCam_InitSequence(void)
     Camera_Verify(0x1014, 0x11A1004D, 0xEFFFFFFFUL, "BiasDiff");
     Camera_Verify(0x9008, 0x00000644, 0xFFFFFFFFUL, "TimeBaseCtrl");  /* before stream start */
 
-    printf("[CAM] init: done\r\n");
+    EvtCam_Log("[CAM] init: done\r\n");
     return USB_INT_SUCCESS;
 }
 

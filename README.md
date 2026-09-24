@@ -39,6 +39,7 @@ own, e.g. to decode a recording. `evt3_accum` sits on top of `evt3_decode`
 | Function | Purpose |
 |---|---|
 | `EvtCam_Init()` | One-time USBSS host bring-up. Call once at startup. |
+| `EvtCam_SetLogHook(fn)` | Send the driver's messages to `fn(const char *line)` instead of `printf` (for a core with no UART). |
 | `EvtCam_Enumerate()` | Enumerate + identify the camera. Call once per physical connect. |
 | `EvtCam_InitSequence()` | Full sensor init (handshake, biases, ERC, stream drain). Re-run before every `EvtCam_StartStream()`, not just once. |
 | `EvtCam_StartStream()` | Start the EVT3 event stream. |
@@ -112,6 +113,42 @@ count, and 0.33% of events were unaccounted for. With `ReadSafe` (or one packet 
 read): 0 back-steps, 0 timestamp errors in 6M `TIME_LOW` words, 99.999% of counts
 exact. **If your timestamps look non-monotonic, first check how you read the stream.**
 
+## High event rates: the read loop must never pause (measured)
+
+Measured on the IDS uEye XCP-E / IMX636 against a source of about 35 million events/s (100 MB/s
+of EVT3, ERC off). All numbers below are from `HOST_SS_EVT3_DECODE`'s debug build; the switches
+`TEST_READ_ONLY` / `TEST_DELAY_US` in its `main.c` reproduce them.
+
+- **The read path itself sustains ~100 MB/s.** With nothing but `EvtCam_StreamReadSafe()` in the
+  loop (8 packets per call): 99-102 MB/s, about 12,600 reads/s, **99% of the sensor's timeline
+  delivered**, clean timestamps (0 back-steps in sampled buffers). A full 8 KB read takes about
+  25 us (330 MB/s) when the camera has data waiting. The USB link stays in U0 throughout.
+- **Any pause between reads longer than about 30-50 us collapses ingest.** Artificial pause after
+  each 8 KB read: 25 us = 99.8 MB/s; 50 us = 6.6; 100 us = 3.8; 200 us = 1.5; 400 us = 0.7 MB/s
+  (coverage 99% -> 85% -> 79% -> 65% -> 45%). After a pause, each following read takes
+  milliseconds. It is a cliff, not a slope, and it is far more than the CPU time lost: it looks
+  like the camera's output buffering (roughly 4 KB at this rate, inferred, not read from a
+  datasheet) overflowing and then recovering slowly. Cause not confirmed; power states are ruled out.
+- **So processing on the same core as the reads is limited to what fits between two reads.**
+  Full pipeline (decode + accumulate + debug diagnostics) with the sensor's own rate limiter set:
+  2 Mev/s = 99.6% coverage; 4 Mev/s = 98.8%; **8 Mev/s = 84%, and only 1.1 M events/s decoded;
+  16 Mev/s = 49%, 0.4 M events/s decoded.** Offering the pipeline more than about 4-6 Mev/s makes
+  it deliver LESS, not the same. (Debug build; the production build has more headroom, not measured.)
+- **Consequences.**
+  1. Set the sensor's event-rate controller (`gCamErcMaxEvents`, e.g. 4000 = 4 Mev/s) to what the
+     consumer can actually process. The ERC drops events cleanly at the source; overflow drops them
+     unpredictably and can starve the whole stream.
+  2. To capture high-rate bursts at all, separate the two jobs: one context does nothing but service
+     the endpoint into a large ring (the USB DMA writes straight into it), another decodes from the
+     ring at its own pace, so the ring absorbs bursts. On this chip that means giving the reads to
+     the other core; the ring must be in memory both can see. Not built yet.
+  3. Even then, 100 MB/s of EVT3 cannot be decoded on one V5F (about 6-11 cycles/byte at 400 MHz
+     is 35-65 MB/s at best), so a sustained 35 Mev/s stream needs the ERC (or a lighter consumer,
+     e.g. counting events instead of decoding them).
+- **Unexplained:** with the pipeline overloaded, the events that do get through are a sparse sample of
+  the true stream, not the head of each burst as I first assumed; the stream's own E014 event
+  counts also fail to reconcile in that state. Do not trust event counts from an overloaded pipeline.
+
 **Timestamps.**
 - `t` is a 24-bit microsecond time (wraps every 16.7 s; compare with signed 24-bit
   differences, e.g. `(int32_t)((a - b) << 8) >> 8`). It is exactly what the EVT3 spec
@@ -149,6 +186,80 @@ and undocumented; it is counted and skipped.
 returned ring contents, the final `Evt3Decoder` struct (`memcmp`) and the head.
 `HOST_SS_EVT3_DECODE/V5F/User/main.c` (`RunBench`, `SynthFixture`) does exactly
 this on each stream start and prints `[BENCH] ... matches ref`; copy it.
+
+## Reading on the second core (V3F reads, V5F decodes) - measured
+
+`HOST/HOST_SS_EVT3_DECODE` splits the work across the two cores so that decode and display can never
+pause the USB reads (the cause of the collapse in the section above):
+
+```
+camera --USB3--> [V3F: EvtCam_StreamIn, nothing else] --> 256 x 1 KB slot ring --> [V5F: decode, accumulate, display, UART]
+```
+
+- **V3F** owns the driver (`EvtCam_Init/Enumerate/InitSequence/StartStream/StreamIn/StopStream`). It reads one
+  1 KB packet straight into the next ring slot, publishes it, and reads again. When V5F falls behind and the
+  ring is full it drops that packet (counted) and keeps reading: it never stalls.
+- **V5F** consumes slots, and sends commands (start, stop, biases, rate limit) through a control block.
+- The ring and control block live in the chip's inter-core shared RAM (`0x200C0000-0x20180000`, zero wait
+  states for both cores) at `0x2013F000`; the V3F linker script stops V3F's own RAM there. Definitions:
+  `HOST_SS_EVT3_DECODE/Common/Common/shared_ring.h` (each field has one writer; single producer / single
+  consumer, so no locks, only a `fence` before publishing an index).
+- V3F must not use the UART, so its driver messages go through `EvtCam_SetLogHook()` into a text ring that
+  V5F prints.
+
+Measured with the camera on a busy scene (about 35 Mev/s, 100 MB/s if it could all be read):
+
+| | single core (read + process in one loop) | V3F reader |
+|---|---|---|
+| USB read rate, no ERC | collapses to 0.5-1 MB/s once processing is added | **115-119 MB/s**, 113k reads/s, 0 timeouts |
+| gap between reads | tens to hundreds of us (processing) | **210 ns** average |
+| ERC 8 Mev/s, decoded | 1.06 Mev/s (84% sensor-time coverage) | 3.6 Mev/s, the rest dropped by V5F and counted |
+| ERC 16 Mev/s or no ERC, decoded | 0.42 Mev/s (49% coverage) | 3.3-3.6 Mev/s, the rest dropped and counted |
+| ERC 4 Mev/s | stable | stable: 0 drops, ring peak 68/255 |
+| ERC 2 Mev/s | stable | stable: 0 drops, ring peak 22/255 |
+
+So the consumer (decode + accumulate + frame display on V5F) is the limit at roughly 3.5-4 Mev/s (about
+14 MB/s), the same figure as before, but overload is now a counted, controlled drop of whole packets rather than
+the camera's output collapsing. To capture everything you still need the ERC (`r 4000` here) or a lighter
+consumer; a sustained 35 Mev/s is beyond one V5F either way.
+
+Things learned building it (each cost a debugging round):
+
+- **V3F has no `mcycle`/`cycle` CSR**: reading it is an illegal-instruction fault (`mcause=2`, `mtval` = the
+  `csrr` opcode). The HardFault handler resets the chip, which looks like a random reboot. Use `SysTick0->CNT`
+  for timing on V3F, and note `Delay_Us/Delay_Ms` reprogram and stop that same counter.
+- **V3F's linker stack is 2 KB**: the driver's `vsnprintf` log hook overflowed it. The project uses 8 KB.
+- **Reading the shared SRAM a halfword at a time is slow for V5F** (the decoder took ~40 cycles/byte from it
+  against ~13 from local RAM). Copy each slot into V5F's own RAM with 32-bit loads first (about 1 cycle/byte)
+  and release the slot straight after the copy.
+- V3F's HardFault handler writes `mcause/mepc/mtval` to `SR_CRASH` (`0x2013FFC0`, not cleared at boot) and V5F
+  prints them after the reset, so a V3F crash is visible even though V3F has no UART.
+- The ERC command `r` is applied when the stream starts (`ercMax` in the control block is copied into
+  `gCamErcMaxEvents` by V3F before `EvtCam_InitSequence()`).
+
+### Faster consumer: fused decode + accumulate (`Acc_DecodeConsume`)
+
+With the reader on V3F the limit is V5F's decode + accumulate. `Acc_DecodeConsume(&dec, buf, len)` does both in
+one pass over the raw words (`evt3_accum_fused_impl.h`): events go straight into the frame buffer with no event
+ring, the timestamp work (frame-close check, lateness, which buffer) is done once per timestamp group instead of
+per event, the row offset once per ADDR_Y, and the word types are dispatched with a chain of direct branches
+instead of a `switch` (on a busy scene about 70% of words change type from the previous one, and this core's
+indirect jump mispredicts almost every time). The frames, accumulator statistics and decoder timeline state are
+identical to `Evt3_Decode()` + `Acc_Consume()` (the example's `[BENCH]` checks it on live and synthetic data with
+three window/slack settings). It does not keep the decoder's diagnostics (timestamp-quality counters, the E014
+count check); use the two-step path for those.
+
+Measured (FRAME build, busy scene, reader on V3F, share of packets the ring had to drop):
+
+| rate limit | two-step | fused |
+|---|---|---|
+| none | 87% | 81% (111M events consumed vs 59M in the same run length) |
+| 6000 (about 6 Mev/s) | 23% | **0%** |
+| 8000 | 39% | 12% |
+| 10000 | not measured | 26% |
+
+The stable range went from about 4 to 6-7 Mev/s (about 21 MB/s, ~16 cycles/byte, ~45 cycles/event, V5F at
+87% decode + 7% slot copy). Still per-event bound: a single-issue core running ~35 instructions per event.
 
 ## Event-frame accumulator (`evt3_accum.h`)
 

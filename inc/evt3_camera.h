@@ -83,6 +83,12 @@ extern "C" {
  * at startup, before EvtCam_Enumerate(). */
 uint8_t EvtCam_Init(void);
 
+/* Send the driver's progress/error messages to `hook` (one formatted line, NUL-terminated,
+ * usually ending in 
+) instead of printf(). For a core that must not touch the UART.
+ * Pass NULL to go back to printf. */
+void EvtCam_SetLogHook(void (*hook)(const char *msg));
+
 /* Run one enumeration + identity pass. Returns USB_INT_SUCCESS when the
  * camera was found, configured and identified. Call once per physical
  * connect (a real SetAddress can only be issued once per connection -
