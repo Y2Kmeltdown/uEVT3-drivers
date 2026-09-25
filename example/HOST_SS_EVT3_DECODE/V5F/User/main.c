@@ -50,6 +50,20 @@
 #define APP_MODE_FRAME 1
 #define APP_MODE       APP_MODE_FRAME
 
+/* FRAME build only: where the accumulated frames are shown.
+ *   FRAME_OUT_ASCII : 80x20 ASCII over the UART at 15 fps. `s` starts the stream, `f` toggles the view.
+ *   FRAME_OUT_LCD   : 240x240 ST7789 on SPI2 at 30 fps (lcd_view.c). The stream starts by itself when the camera
+ *                     is connected and frames are always drawn: `s` and `x` still work, `f` does nothing. */
+#define FRAME_OUT_ASCII 0
+#define FRAME_OUT_LCD   1
+#define FRAME_OUT       FRAME_OUT_LCD
+
+#if APP_MODE == APP_MODE_FRAME && FRAME_OUT == FRAME_OUT_LCD
+#define USE_LCD 1
+#else
+#define USE_LCD 0
+#endif
+
 /* Fast path: one pass over the raw words, no event ring (evt3_accum_fused_impl.h). The diagnostic
  * build keeps the two-step decoder + accumulator (it has the timestamp/count checks) unless level 3. */
 #if APP_MODE == APP_MODE_FRAME || TEST_READ_ONLY == 3
@@ -67,6 +81,7 @@
 #include "evt3_decode.h"
 #include "evt3_accum.h"
 #include "frame_view.h"
+#include "lcd_view.h"
 #include "shared_ring.h"
 
 /* Every print goes through this: the live display sends through an interrupt-
@@ -240,7 +255,9 @@ static void PollUartCommands(void)
         } else if (len == 0 && rx == '?') {
             ShowSettings();
         } else if (len == 0 && (rx == 'f' || rx == 'F')) {
-#if APP_MODE == APP_MODE_FRAME
+#if USE_LCD
+            printf("[LCD] the display is always on\r\n");
+#elif APP_MODE == APP_MODE_FRAME
             if (!sStreaming) printf("[FRAME] not streaming - start with 's' first\r\n");
             else View_Toggle();                 /* live display on / off */
 #else
@@ -309,7 +326,9 @@ static uint32_t sReads, sFullReads;             /* slots this interval / slots t
 
 static void OnFrame(const AccFrame *f)
 {
-#if APP_MODE == APP_MODE_FRAME
+#if USE_LCD
+    LcdView_OnFrame(f, NowMs());
+#elif APP_MODE == APP_MODE_FRAME
     View_OnFrame(f, NowMs());
 #else
     if (f->events > sFrameEvMax) sFrameEvMax = f->events;
@@ -819,6 +838,12 @@ int main(void)
 {
     uint8_t lastConn = 0xFF, lastType = 0xFF;
     SrControl *sr = SR_CTL;
+#if USE_LCD
+    /* Auto-start: armed at boot and at every (re)connect, disarmed once a start is requested (so `x` stays stopped
+     * until the camera is replugged or `s` is pressed). A failed attempt re-arms after ~3 s, up to 5 tries. */
+    uint8_t  autoArm = 1, autoTries = 0;
+    uint32_t idleTicks = 0, autoAt = 0;         /* idle main-loop iterations (about 3-5 ms each) */
+#endif
 
     SystemAndCoreClockUpdate();
     Delay_Init();
@@ -848,7 +873,9 @@ int main(void)
         SR_CRASH[0] = 0;
     }
     UartRxInit();
-#if APP_MODE == APP_MODE_FRAME
+#if USE_LCD
+    Lcd_Init();                                 /* SPI2 + DMA + panel; the UART stays a plain console */
+#elif APP_MODE == APP_MODE_FRAME
     View_Init();                                /* interrupt-driven TX for the live display */
 #endif
 
@@ -858,12 +885,33 @@ int main(void)
     while (1) {
         PollUartCommands();
         DrainV3fLog();
+#if USE_LCD
+        idleTicks++;
+        LcdView_Tick(0);                        /* finish a send, redraw after a status change */
+#endif
 
         if (sr->connect != lastConn || sr->usbType != lastType) {
             printf("[CAM] link state: connect=%u type=%u\r\n", (unsigned)sr->connect, (unsigned)sr->usbType);
             lastConn = sr->connect;
             lastType = sr->usbType;
+#if USE_LCD
+            if (sr->connect == USB_INT_CONNECT && sr->usbType == USB_U30_SPEED) {
+                autoArm = 1; autoTries = 0; autoAt = 0;
+                LcdView_SetStatus(LCD_ST_READY);
+            } else {
+                LcdView_SetStatus(LCD_ST_NO_CAMERA);
+            }
+#endif
         }
+
+#if USE_LCD
+        if (autoArm && !sStartReq && !sWaitStart && !sStreaming && sr->connect == USB_INT_CONNECT &&
+            sr->usbType == USB_U30_SPEED && idleTicks >= autoAt) {
+            printf("[CAM] camera connected: starting the stream automatically\r\n");
+            sStartReq = 1;
+            autoArm = 0;
+        }
+#endif
 
         /* `s`: ask V3F to enumerate, init and start the camera; it reports back through the control
          * block. Only while the SS link is up, as before. */
@@ -871,11 +919,18 @@ int main(void)
             sStartReq = 0;
             sr->reqStart = 1;
             sWaitStart = 1;
+#if USE_LCD
+            LcdView_SetStatus(LCD_ST_READY);
+#endif
         }
         if (sWaitStart && !sr->reqStart && !sr->starting && !sr->streaming) {
             sWaitStart = 0;
             printf("[CAM] start failed (V3F stage code %03lX: 1xx enumerate, 2xx init, 3xx start; xx = status)\r\n",
                    (unsigned long)sr->startStage);
+#if USE_LCD
+            LcdView_SetStatus(LCD_ST_ERROR);
+            if (++autoTries < 5) { autoArm = 1; autoAt = idleTicks + 1000; }
+#endif
         }
 
         if (sWaitStart && sr->streaming) {
@@ -899,7 +954,9 @@ int main(void)
                 Acc_Init(gAccWindowUs, ACC_SLACK_US, OnFrame);
                 aprev = gAcc;
 
-#if APP_MODE == APP_MODE_FRAME
+#if USE_LCD
+                printf("[CAM] streaming to the LCD, 'x' to stop\r\n");
+#elif APP_MODE == APP_MODE_FRAME
                 printf("[CAM] streaming - press 'f' for the live ASCII view (toggles), 'x' to stop\r\n");
 #else
                 printf("[CAM] streaming (send 'x' to stop, 'f' for a frame dump); [STAT]/[ACC] lines once per second; frame window %lu us, slack %u us\r\n",
@@ -908,6 +965,9 @@ int main(void)
                 sStopReq = 0;
                 sr->reqClrStats = 1;
                 sStreaming = 1;
+#if USE_LCD
+                LcdView_SetStatus(LCD_ST_STREAMING);
+#endif
                 printf("[CAM] V3F reader at %lu MHz, ring %u x %u bytes\r\n", (unsigned long)(sr->v3fClock / 1000000),
                        (unsigned)SR_SLOTS, (unsigned)SR_SLOT_BYTES);
                 sCycAcc = 0; { uint32_t c; __asm__ volatile ("csrr %0, cycle" : "=r"(c)); sCycLast = c; }
@@ -980,7 +1040,9 @@ int main(void)
                     }
 
                     now = NowMs();
-#if APP_MODE == APP_MODE_FRAME
+#if USE_LCD
+                    LcdView_Tick(now);
+#elif APP_MODE == APP_MODE_FRAME
                     View_Tick(now);
 #endif
 #if APP_MODE == APP_MODE_DEBUG
@@ -1148,7 +1210,10 @@ int main(void)
                 }
                 sStopReq = 0;
                 sStreaming = 0;
-#if APP_MODE == APP_MODE_FRAME
+#if USE_LCD
+                LcdView_PrintStats();
+                LcdView_SetStatus(sr->connect == USB_INT_CONNECT ? LCD_ST_READY : LCD_ST_NO_CAMERA);
+#elif APP_MODE == APP_MODE_FRAME
                 if (View_Active()) View_Toggle();      /* restore the terminal */
 #endif
                 printf("[CAM] stopped - total: events=%lu bytes=%lu | backsteps=%lu bad=%lu oth=%lu wraps=%lu\r\n",
