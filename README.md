@@ -7,6 +7,8 @@ other projects that just need "drive this camera over USB3" without pulling in
 SD recording, Ethernet, an IPC mailbox, or anything else that project also
 happens to do.
 
+![uEVK Hello World demo](media/uEVK-Hello-World.gif)
+
 ## Supported cameras
 
 `EvtCam_Enumerate()` accepts the USB IDs in the `camIds[]` table (`src/evt3_camera.c`): all cameras that speak the
@@ -22,6 +24,9 @@ The sensor must report IMX636 or IMX646. Cameras with the same sensor but a USB3
 different protocol and are not supported. To add a device that does speak this protocol, add a row to `camIds[]`.
 
 ## What's in here
+
+**Designing a board around this MCU?** See [`docs/pcb-pin-allocation.md`](docs/pcb-pin-allocation.md): a pin allocation for the
+camera, UHS-I SD, external SDRAM, LCD and buttons (datasheet-derived, untested on hardware).
 
 **A complete working application is in [`example/`](example/README.md)** (dual-core: V3F reads USB, V5F decodes and displays).
 
