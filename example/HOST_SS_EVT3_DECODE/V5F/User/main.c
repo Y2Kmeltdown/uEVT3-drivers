@@ -358,9 +358,9 @@ static void OnFrame(const AccFrame *f)
  * CAM_ERC_REFERENCE_US (1000 us) period, so 10000 = ~10M events/s.
  * Values below are the vendor default_configuration biases and the rate limit
  * the earlier firmware was tuned with. */
-#define DEFAULT_BIAS_DIFF_ON   90
+#define DEFAULT_BIAS_DIFF_ON   110
 #define DEFAULT_BIAS_DIFF      77
-#define DEFAULT_BIAS_DIFF_OFF  90
+#define DEFAULT_BIAS_DIFF_OFF  110
 #define DEFAULT_BIAS_REFR      20
 #define DEFAULT_ERC_MAX_EVENTS 0
 
