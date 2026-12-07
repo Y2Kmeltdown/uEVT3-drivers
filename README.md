@@ -2,7 +2,7 @@
 
 CH32H417 USB3 SuperSpeed host driver for a Prophesee IMX636/IMX646-based event
 camera (specifically verified against an IDS uEye XCP-E/XLS-E), extracted from
-an earlier all-in-one firmware (HOST_SS_ACCESS_SECTOR, not part of this repo) so it can be reused with minimal config in
+an earlier all-in-one firmware (not part of this repo) so it can be reused with minimal config in
 other projects that just need "drive this camera over USB3" without pulling in
 SD recording, Ethernet, an IPC mailbox, or anything else that project also
 happens to do.
@@ -363,22 +363,38 @@ over an interrupt-driven UART queue).
 ## Wiring a new project (MounRiver Studio / Eclipse CDT `.cproject`)
 
 1. Add a linked resource in the consuming project pointing at this folder
-   (e.g. named `EvtCamDriver`).
+   (e.g. named `EvtCamDriver`). The example's link is relative
+   (`PARENT-3-PROJECT_LOC`) and only works from inside this repository. If the
+   project is on another drive, put an absolute path in `.project`:
+   `<location>D:/path/to/evt3_camera_driver</location>`.
 2. Add `.../EvtCamDriver/inc` to the C (and C++, if the project has one) compiler
    include-path list, in **every** build configuration (Release/Debug).
-3. That's it - the project's existing whole-workspace `sourceEntries` wildcard
-   picks up `EvtCamDriver/src/*.c` automatically once the linked resource
-   exists. Verify by checking for `obj/EvtCamDriver/src/*.o` after a build.
-4. No linker script changes, no extra library links needed.
-5. **Command-line builds** (the `mounriver` skill / `make` in `obj/`) use the
-   IDE-generated `obj/EvtCamDriver/src/subdir.mk`, which lists each linked
-   source with its own explicit rule. The IDE regenerates it when you build in
-   MounRiver Studio; if you add a source file to this package and build only
-   from the command line, clone an existing `EvtCamDriver/src/<file>.o:` rule
-   (two lines) and add the file to the `C_SRCS`/`C_DEPS`/`OBJS` lists there, or
-   open the project in the IDE once. Symptom of forgetting:
-   `No rule to make target 'EvtCamDriver/src/<file>.o'`.
-6. `evt3_decode.c` uses `__builtin_popcount`/`__builtin_ctz`, which compile to
+3. **Exclude `EvtCamDriver/example` from the build** (the `excluding` list of the
+   `sourceEntries` entry in `.cproject`). The wildcard there picks up every `.c`
+   file below the linked folder, and `example/` is a complete second project:
+   without this the link fails with `multiple definition of ...` errors.
+   Afterwards check that `obj/EvtCamDriver/src/*.o` exists and
+   `obj/EvtCamDriver/example` does not.
+4. Choose the core(s).
+   - **Everything on one core:** no linker script changes, no extra libraries.
+   - **V3F reads, V5F decodes** (as in `example/`): also exclude
+     `src/evt3_decode.c` and `src/evt3_accum.c` from V3F, and `src/usbss_host.c`,
+     `src/usb_enum.c` and `src/evt3_camera.c` from V5F. End V3F's RAM where the
+     shared ring starts, and raise its stack; copy both from the example's
+     `V3F/Ld/Link_v3f.ld`.
+5. **If V5F prints, define `DEBUG=1` for the whole V5F project.** The MounRiver
+   template's `debug.h` sends V5F's `printf` to USART8 (PB4), but the WCH-LinkE
+   serial port is on USART1 (PA9), so nothing appears. A `#define` in `main.c` is
+   not enough: `debug.c` is compiled separately.
+6. **After flashing or resetting the MCU, power-cycle the camera.** The USB3 link
+   does not come back from an MCU reset alone. If the probe powers the board:
+   `wlink set-power disable5v --chip CH32H41X`, then the same with `enable5v`.
+7. **Command-line builds:** use the
+   [ch32h417 tool](https://github.com/Y2Kmeltdown/ch32h417-skill), which needs no
+   makefiles. List the driver files for each core in a `ch32.json`, as in
+   [the example's](example/HOST_SS_EVT3_DECODE/ch32.json). Do not commit the
+   makefiles MounRiver Studio writes to `obj/`: they contain absolute paths.
+8. `evt3_decode.c` uses `__builtin_popcount`/`__builtin_ctz`, which compile to
    single instructions when the target has Zbb (the V5F build flags include
    `_zbb`) and to slower library code otherwise; it is correct either way. It
    also uses `#pragma GCC optimize("O2")`, so it is fast even in an `-Os`

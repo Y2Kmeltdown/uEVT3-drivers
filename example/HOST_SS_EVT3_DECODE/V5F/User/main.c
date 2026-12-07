@@ -10,21 +10,18 @@
  *                      see evt3_decode.h). No SD recording, no
  *                      Ethernet, no IPC mailbox - this project's whole point
  *                      is a clean, minimal foundation to build real-time
- *                      EVT3 decode against next, without HOST_SS_ACCESS_
- *                      SECTOR's SD/Ethernet/UI complexity in the way.
+ *                      EVT3 decode against next.
  *
  *                      UART: USART1 @ 921600, PA9 TX (debug.c) / PA10 RX
- *                      (added here) - same pins/baud as HOST_SS_ACCESS_
- *                      SECTOR's Camera_UartPollCommands, and safe to reuse
- *                      since V3F never touches USART1 in this project (see
- *                      V3F/User/main.c).
+ *                      (added here). Safe to use since V3F never
+ *                      touches USART1 in this project (see V3F/User/main.c).
  *
  *                      Commands: see the list above ShowSettings(). Build mode
  *                      (debug output vs live ASCII frame display): APP_MODE.
  *******************************************************************************/
 
 /* NOTE: debug.h defaults DEBUG to DEBUG_UART8 (USART8/PB4) for Core_V5F. V5F/.cproject
- * (and the generated obj subdir.mk files) therefore pass -DDEBUG=1 (USART1/PA9, the WCH-LinkE bridge)
+ * (and the ch32h417 command-line tool) therefore pass -DDEBUG=1 (USART1/PA9, the WCH-LinkE bridge)
  * project-wide - a #define here would NOT reach debug.c, which is compiled separately. */
 
 /* ---- BUILD MODE (edit this) -----------------------------------------------

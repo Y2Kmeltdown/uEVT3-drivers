@@ -1,0 +1,7 @@
+{
+  "include": ["../../inc"],
+  "cores": {
+    "V3F": { "sources": ["../../src/usbss_host.c", "../../src/usb_enum.c", "../../src/evt3_camera.c"] },
+    "V5F": { "sources": ["../../src/evt3_decode.c", "../../src/evt3_accum.c"] }
+  }
+}
