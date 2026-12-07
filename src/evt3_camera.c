@@ -307,8 +307,10 @@ uint8_t EvtCam_Enumerate(void)
  *==========================================================================*/
 
 #define CAM_LEN(t)          (sizeof(t) / sizeof((t)[0]))
-#define CAM_DRAIN_MAX       32          /* max EP 0x81 drain iterations (post-init: small
-                                         * expected backlog) */
+#define CAM_DRAIN_MAX       1024        /* EP 0x81 drain safety cap, in packets. Must stay well
+                                         * above the camera's backlog (28-31 usual, 36 seen):
+                                         * anything left over starts the next stream with old
+                                         * timestamps. */
 #define CAM_SPIN_DRAIN      2000000UL   /* per-attempt poll budget          */
 
 /* One register write + optional delay-after, mirroring one Rust write row. */
@@ -1103,7 +1105,7 @@ static const CamRegWrite camTabShutdown[] = {
  *          until the device stops sending; a timeout ends the drain -
  *          this is the only real end condition, maxPackets is just a
  *          safety cap). Called once per EvtCam_InitSequence() (via
- *          Camera_DrainStream, the small-cap wrapper below), which now
+ *          Camera_DrainStream, the wrapper below), which now
  *          runs on every 's' (development notes, Phase 7/6 - re-running the full
  *          init, not a lightweight restart, turned out to be the correct
  *          fix once it became clear the sensor's own timestamp counter
@@ -1251,11 +1253,11 @@ uint8_t EvtCam_InitSequence(void)
     Camera_Verify(0xB020, 0x00002000, 0xFFFFFFFFUL, "MipiPacketSize");
     Camera_Verify(0xB028, 0x00000FA0, 0xFFFFFFFFUL, "MipiFramePeriod");
     Camera_Verify(0xB030, 0x00003E80, 0xFFFFFFFFUL, "MipiFrameBlanking");
-    /* BiasDiff: update_configuration rewrote it with vdac_ctl=0, so the
-     * final value is 0x11A1004D (the init-phase 0x11A1504D is overwritten).
+    /* BiasDiff: update_configuration rewrote it with vdac_ctl=0 and the
+     * application's gCamBiasDiff (the init-phase 0x11A1504D is overwritten).
      * Bit 28 ("single") is a write-only strobe that reads back 0, so it is
      * masked out of the comparison. */
-    Camera_Verify(0x1014, 0x11A1004D, 0xEFFFFFFFUL, "BiasDiff");
+    Camera_Verify(0x1014, 0x11A10000UL | gCamBiasDiff, 0xEFFFFFFFUL, "BiasDiff");
     Camera_Verify(0x9008, 0x00000644, 0xFFFFFFFFUL, "TimeBaseCtrl");  /* before stream start */
 
     EvtCam_Log("[CAM] init: done\r\n");
